@@ -527,6 +527,8 @@ cleanup() {
     if [[ "$UPDATE_UNITS_CREATED" == true ]]; then
       systemctl disable --now hl-panel-update.socket >/dev/null 2>&1 || true
       systemctl stop hl-panel-update.service >/dev/null 2>&1 || true
+      systemctl disable --now hl-panel-backup-cleanup.timer >/dev/null 2>&1 || true
+      systemctl stop hl-panel-backup-cleanup.service >/dev/null 2>&1 || true
     fi
     remove_owned_files
     systemctl daemon-reload >/dev/null 2>&1 || true
@@ -799,7 +801,7 @@ if ! ln -s "$NGINX_AVAILABLE" "$NGINX_ENABLED"; then fail "Nginx 启用路径在
 OWNED_SYMLINKS["$NGINX_ENABLED"]="$NGINX_AVAILABLE"
 install_new_file "$FINAL_RELEASE/deploy/systemd/hl-panel-control-api.service" /etc/systemd/system/hl-panel-control-api.service root root 0644
 SYSTEMD_UNIT_CREATED=true
-for update_unit in hl-panel-update.socket hl-panel-update.service; do
+for update_unit in hl-panel-update.socket hl-panel-update.service hl-panel-backup-cleanup.service hl-panel-backup-cleanup.timer; do
   install_new_file "$FINAL_RELEASE/deploy/systemd/$update_unit" "/etc/systemd/system/$update_unit" root root 0644
   UPDATE_UNITS_CREATED=true
 done
@@ -825,6 +827,7 @@ if [[ -n "$MIGRATION_RECEIVER" ]]; then
 fi
 systemctl enable --now hl-panel-control-api.service
 systemctl enable --now hl-panel-update.socket
+systemctl enable --now hl-panel-backup-cleanup.timer
 
 log "等待 API 本机健康检查（127.0.0.1:$API_PORT）"
 HEALTH_RESPONSE=""
