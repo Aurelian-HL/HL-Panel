@@ -1,0 +1,11 @@
+# Managed by HL-panel: conservative backup retention.
+[Unit]
+Description=HL-Panel verified old backup cleanup
+ConditionPathExists=/opt/hl-panel/maintenance/backup-retention.py
+[Service]
+Type=oneshot
+UMask=0077
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/usr/bin/python3 /opt/hl-panel/maintenance/backup-retention.py
+TimeoutStartSec=20min

@@ -14,7 +14,7 @@ while (($#)); do
   esac
 done
 [[ "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { echo 'Invalid repository' >&2; exit 2; }
-[[ "$version" == latest || "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid release tag' >&2; exit 2; }
+[[ "$version" == latest || "$version" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo 'Invalid release tag' >&2; exit 2; }
 [[ $(id -u) == 0 ]] || { echo '请使用 root 执行面板安装。' >&2; exit 1; }
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { echo '当前正式安装包支持 Linux amd64（x86_64）。' >&2; exit 1; }
 bootstrap_packages=()
@@ -35,7 +35,7 @@ if [[ "$version" == "latest" ]]; then
     *) echo '最新正式版本地址无效；未创建面板实例。' >&2; exit 2 ;;
   esac
 fi
-[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid release tag' >&2; exit 2; }
+[[ "$version" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo 'Invalid release tag' >&2; exit 2; }
 temporary="$(mktemp -d)"
 trap 'rm -rf -- "$temporary"' EXIT
 curl --fail --silent --show-error --location --retry 2 --connect-timeout 15 --max-time 60 \

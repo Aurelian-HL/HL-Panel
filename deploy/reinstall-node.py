@@ -24,7 +24,7 @@ STATE = Path('/var/lib/hl-panel-edge')
 UNIT = Path('/etc/systemd/system/hl-panel-edge-agent.service')
 CA_FILE = Path('/etc/hl-panel/edge-agent-ca.pem')
 SERVICE = 'hl-panel-edge-agent.service'
-USAGE_ROLLBACK_GUARD = 4
+USAGE_ROLLBACK_GUARD = 3
 
 
 class ReinstallError(Exception):
@@ -78,12 +78,7 @@ def atomic_install(source, destination, mode, uid=0, gid=0):
 
 def start_service():
     run(['systemctl', 'daemon-reload'])
-    # Reset may reject an inactive, garbage-collected unit. It must not block
-    # the real start below; a failed start or inactive service still fails.
-    try:
-        run(['systemctl', 'reset-failed', SERVICE])
-    except ReinstallError:
-        print('[HL-panel 节点重装] 未能清除服务失败计数，继续实际启动并验证服务。', file=sys.stderr)
+    run(['systemctl', 'reset-failed', SERVICE])
     run(['systemctl', 'enable', SERVICE])
     run(['systemctl', 'start', SERVICE])
     for _ in range(15):
@@ -125,27 +120,15 @@ def request_reenrollment(origin, context, credential, payload):
 
 
 def require_usage_rollback_compatible(binary):
-    """Preserve journal, recovery witness and emergency escrow compatibility."""
+    """Keep the same format gate as update-node.py, including old bootstraps."""
     path = STATE/'usage-journal.json'
     require(not path.is_symlink(), '计量账本不能为链接；保留当前程序和回滚目录')
-    recovery = path.with_name(path.name + '.recovery')
-    escrow = path.with_name(path.name + '.stop-checkpoint')
-    require(not recovery.is_symlink() and not escrow.is_symlink(), '计量恢复文件不能为链接；保留当前程序和恢复证据')
-    has_recovery = recovery.exists() or escrow.exists()
-    if has_recovery:
-        try:
-            result = subprocess.run([str(binary), '--usage-recovery-version'], capture_output=True, timeout=10)
-            compatible = result.returncode == 0 and result.stdout.strip() == b'1'
-        except (OSError, subprocess.TimeoutExpired):
-            compatible = False
-        require(compatible, '存在计量恢复证据或停用封存，程序必须支持恢复格式 V1；保留当前程序、账本及恢复证据')
     try:
         with path.open('rb') as stream:
             raw = stream.read(8 * 1024 * 1024 + 1)
         require(len(raw) <= 8 * 1024 * 1024, '计量账本超出检查范围；保留当前程序和回滚目录')
         journal = json.loads(raw)
     except FileNotFoundError:
-        require(not has_recovery, '计量主文件缺失但恢复证据仍存在；先用当前兼容程序恢复，禁止重置账本')
         for suffix in ('.segments', '.checkpoints'):
             directory = path.with_name(path.name + suffix)
             require(not directory.is_symlink() and (not directory.exists() or
@@ -263,7 +246,7 @@ def reinstall_staged(args, stage):
     require(credential.get('node_id') and credential.get('node_credential'), '现有节点凭据无效')
     require(config.get('data_dir') == str(STATE) and config.get('engine_mode') == 'mixed', '不是受管 mixed 节点安装')
     require(config.get('xray_binary_path') == str(ROOT / 'node-engines/xray') and config.get('gost_binary_path') == str(ROOT / 'node-engines/gost'), '不是受管引擎路径')
-    require(re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', args.version), '版本无效')
+    require(re.fullmatch(r'v[0-9]+\.[0-9]+(?:\.[0-9]+)?', args.version), '版本无效')
     token = os.environ.pop('HL_INSTALL_ENROLLMENT_TOKEN', '')
     require(re.fullmatch(r'[A-Za-z0-9_-]{8,256}', token), '缺少有效注册令牌')
     context = ssl.create_default_context(cafile=args.ca_file or None)

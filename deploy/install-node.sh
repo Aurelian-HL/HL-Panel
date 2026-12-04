@@ -27,7 +27,7 @@ done
 [[ $(id -u) == 0 ]] || { echo '请在目标节点机使用 root 执行。' >&2; exit 1; }
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || { echo '当前正式安装包支持 Linux amd64（x86_64）。' >&2; exit 1; }
 [[ "$repository" == Aurelian-HL/HL-Panel ]] || { echo '仅支持 HL-panel 官方仓库。' >&2; exit 2; }
-[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '请指定正式版本标签。' >&2; exit 2; }
+[[ "$version" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo '请指定正式版本标签。' >&2; exit 2; }
 [[ "$origin" =~ ^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$ ]] || { echo '面板地址必须是 HTTPS 域名或 IPv4，可带端口，不含路径。' >&2; exit 2; }
 [[ -e /run/systemd/system ]] || { echo '节点安装需要 systemd。' >&2; exit 1; }
 [[ "$enrollment_token" =~ ^[A-Za-z0-9_-]{8,256}$ ]] || { echo '缺少或无效的 --token，请在面板生成完整安装命令。' >&2; exit 2; }

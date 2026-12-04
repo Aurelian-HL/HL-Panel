@@ -35,7 +35,7 @@ with urllib.request.urlopen(c['control_plane_url']+'/api/v1/public/site-info',co
 PY
   )
 fi
-[[ "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '面板未运行正式版本。' >&2; exit 1; }
+[[ "$version" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo '面板未运行正式版本。' >&2; exit 1; }
 temporary=$(mktemp -d)
 trap 'rm -rf -- "$temporary"' EXIT
 for source in update-node.py update.py; do

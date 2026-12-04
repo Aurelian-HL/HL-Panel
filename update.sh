@@ -15,7 +15,7 @@ if [[ "$version" == latest ]]; then
   metadata=$(curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 https://api.github.com/repos/Aurelian-HL/HL-Panel/releases/latest)
   version=$(python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' <<<"$metadata")
 fi
-[[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || { echo '正式版本号格式无效' >&2; exit 2; }
+[[ "$version" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*))?$ ]] || { echo '正式版本号格式无效' >&2; exit 2; }
 temporary=$(mktemp -d)
 trap 'rm -rf -- "$temporary"' EXIT
 curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 \

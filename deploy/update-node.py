@@ -24,7 +24,7 @@ METRICS_CONTENT = '# Managed by HL-panel: allow interface metrics.\n[Service]\nR
 FILES = {'edge-agent':'bin/edge-agent', 'node-engines/xray':'bin/xray', 'node-engines/gost':'bin/gost'}
 MAINTENANCE_UNITS = ('hl-panel-node-update.socket', 'hl-panel-node-update.service',
                      'hl-panel-port-reservation.socket', 'hl-panel-port-reservation@.service')
-USAGE_ROLLBACK_GUARD = 4
+USAGE_ROLLBACK_GUARD = 3
 
 
 def verify_maintenance_assets(release):
@@ -47,8 +47,8 @@ def transaction_path(directory):
     parent = directory.parent
     require(not parent.is_symlink() and parent.stat().st_uid == 0 and
             not parent.stat().st_mode & 0o022, '更新临时目录父路径不安全')
-    require(((parent == ROOT and re.fullmatch(r'\.node-update-v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9_-]+', directory.name)) or
-             (parent == LEGACY_STAGING and re.fullmatch(r'update-v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9_-]+', directory.name))),
+    require(((parent == ROOT and re.fullmatch(r'\.node-update-v[0-9]+\.[0-9]+(?:\.[0-9]+)?-[A-Za-z0-9_-]+', directory.name)) or
+             (parent == LEGACY_STAGING and re.fullmatch(r'update-v[0-9]+\.[0-9]+(?:\.[0-9]+)?-[A-Za-z0-9_-]+', directory.name))),
             '不是受管更新临时目录')
     require(directory.stat().st_uid == 0 and not directory.stat().st_mode & 0o077,
             '更新临时目录权限不安全')
@@ -237,12 +237,9 @@ def install_config(source):
 
 def start_service():
     # Enrollment retries and a failed candidate can exhaust systemd's burst.
-    # An inactive unit can already have been garbage-collected by systemd.
-    # Reset is advisory; the actual start and active() remain mandatory.
-    try:
-        run(['systemctl', 'reset-failed', SERVICE])
-    except UpdateError:
-        print('[HL-panel 节点更新] 未能清除服务失败计数，继续实际启动并验证服务。', file=sys.stderr)
+    # Clear that history only for this explicit, controlled start; automatic
+    # crash restarts still retain the unit's normal rate limit.
+    run(['systemctl', 'reset-failed', SERVICE])
     run(['systemctl', 'start', SERVICE])
 
 
@@ -278,27 +275,15 @@ def restore_metrics(backup):
 
 
 def require_usage_rollback_compatible(binary):
-    """Preserve journal, recovery witness and emergency escrow compatibility."""
+    """Never give compressed durable checkpoints to a pre-V3 Agent."""
     path = STATE/'usage-journal.json'
     require(not path.is_symlink(), '计量账本不能为链接；保留当前程序和回滚目录')
-    recovery = path.with_name(path.name + '.recovery')
-    escrow = path.with_name(path.name + '.stop-checkpoint')
-    require(not recovery.is_symlink() and not escrow.is_symlink(), '计量恢复文件不能为链接；保留当前程序和恢复证据')
-    has_recovery = recovery.exists() or escrow.exists()
-    if has_recovery:
-        try:
-            result = subprocess.run([str(binary), '--usage-recovery-version'], capture_output=True, timeout=10)
-            compatible = result.returncode == 0 and result.stdout.strip() == b'1'
-        except (OSError, subprocess.TimeoutExpired):
-            compatible = False
-        require(compatible, '存在计量恢复证据或停用封存，程序必须支持恢复格式 V1；保留当前程序、账本及恢复证据')
     try:
         with path.open('rb') as stream:
             raw = stream.read(8 * 1024 * 1024 + 1)
         require(len(raw) <= 8 * 1024 * 1024, '计量账本超出检查范围；保留当前程序和回滚目录')
         journal = json.loads(raw)
     except FileNotFoundError:
-        require(not has_recovery, '计量主文件缺失但恢复证据仍存在；先用当前兼容程序恢复，禁止重置账本')
         for suffix in ('.segments', '.checkpoints'):
             directory = path.with_name(path.name + suffix)
             require(not directory.is_symlink() and (not directory.exists() or

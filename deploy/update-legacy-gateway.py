@@ -89,7 +89,7 @@ def candidate(release):
     path = release/'bin/connection-gateway'
     private_regular(path)
     version = command([str(path), '-version'])
-    require(re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', version) is not None,
+    require(re.fullmatch(r'v[0-9]+\.[0-9]+(?:\.[0-9]+)?', version) is not None,
             '旧网关候选程序版本无效')
     return path, version
 

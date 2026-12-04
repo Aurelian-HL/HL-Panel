@@ -19,7 +19,7 @@ import pwd
 SOCKET = '/run/hl-panel-update.sock'
 DIRECTORY = Path('/var/lib/hl-panel-update')
 TASK_ID = re.compile(r'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$')
-TAG = re.compile(r'^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$')
+TAG = re.compile(r'^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:\.(0|[1-9][0-9]{0,8}))?$')
 RAW = 'https://raw.githubusercontent.com/Aurelian-HL/HL-Panel/'
 TERMINAL = {'succeeded', 'failed'}
 UPDATE_TIMEOUT_SECONDS = 1200

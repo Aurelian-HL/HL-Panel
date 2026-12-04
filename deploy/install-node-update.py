@@ -33,8 +33,8 @@ def bootstrap_usage_upgrade_runner(release, script, arguments):
     the V3 writer in the same invocation, even after these disk files change.
     """
     stage = release.parent
-    managed_stage = ((stage.parent == ROOT and re.fullmatch(r'\.node-update-v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9_-]+', stage.name)) or
-                     (stage.parent == LEGACY_STAGING and re.fullmatch(r'update-v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9_-]+', stage.name)))
+    managed_stage = ((stage.parent == ROOT and re.fullmatch(r'\.node-update-v[0-9]+\.[0-9]+(?:\.[0-9]+)?-[A-Za-z0-9_-]+', stage.name)) or
+                     (stage.parent == LEGACY_STAGING and re.fullmatch(r'update-v[0-9]+\.[0-9]+(?:\.[0-9]+)?-[A-Za-z0-9_-]+', stage.name)))
     if script != ROOT / 'update-node.py' or '--rollback' in arguments or release.name != 'release' or not managed_stage:
         return False
     for path in (ROOT, stage.parent, stage, release, release / 'deploy'):
@@ -45,7 +45,7 @@ def bootstrap_usage_upgrade_runner(release, script, arguments):
     safe(info)
     metadata = json.loads(info.read_text())
     version = metadata.get('version', '')
-    if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+', version) or metadata.get('verification_only') is not False:
+    if not re.fullmatch(r'v[0-9]+\.[0-9]+(?:\.[0-9]+)?', version) or metadata.get('verification_only') is not False:
         raise ValueError('invalid guarded updater release')
     old, new = {}, {}
     for name in ('update.py', 'update-node.py'):
@@ -61,7 +61,7 @@ def bootstrap_usage_upgrade_runner(release, script, arguments):
             target[name] = data
     tree = ast.parse(new['update-node.py'])
     if not any(isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'USAGE_ROLLBACK_GUARD' for t in node.targets)
-               and isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= 4 for node in tree.body):
+               and isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= 3 for node in tree.body):
         raise ValueError('candidate updater lacks usage guard')
     if old == new:
         return True
@@ -90,7 +90,7 @@ def bootstrap_usage_upgrade_runner(release, script, arguments):
 
 
 def require_usage_upgrade_runner(release=None, bootstrap=False):
-    """Reject old in-memory updaters before switching to a recovery-aware writer.
+    """Reject old in-memory updaters before they can switch to a V3 writer.
 
     Replacing a Python script on disk does not replace the old process's
     rollback implementation. The current tag's update-node.sh downloads the
@@ -105,7 +105,7 @@ def require_usage_upgrade_runner(release=None, bootstrap=False):
         # Disk contents can be newer than the code running in the parent.
         # Only the guarded parent's subprocess call can issue its own PID
         # marker. An inherited marker from an earlier process is not valid.
-        live_guard = os.environ.get('HL_NODE_USAGE_ROLLBACK_GUARD') == '4:' + str(os.getppid())
+        live_guard = os.environ.get('HL_NODE_USAGE_ROLLBACK_GUARD') == '3:' + str(os.getppid())
         if not script.is_absolute():
             script = parent / 'cwd' / script
         try:
@@ -116,14 +116,14 @@ def require_usage_upgrade_runner(release=None, bootstrap=False):
             tree = ast.parse(raw)
             guarded = any(isinstance(node, ast.Assign) and
                           any(isinstance(target, ast.Name) and target.id == 'USAGE_ROLLBACK_GUARD' for target in node.targets) and
-                          isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= 4
+                          isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= 3
                           for node in tree.body)
         except (OSError, SyntaxError, ValueError):
             guarded = False
         if not guarded or not live_guard:
             if bootstrap and release is not None and bootstrap_usage_upgrade_runner(release, script, arguments):
                 raise ValueError('维护更新器已安全接续，请重试本次更新；当前节点未停止，计量与转发程序未改变')
-            raise ValueError('当前更新器不支持计量恢复证据安全回滚；请使用本版本的 update-node.sh 重新更新，当前节点未停止')
+            raise ValueError('当前更新器不支持 V3 计量账本安全回滚；请使用本版本的 update-node.sh 重新更新，当前节点未停止')
         return
 
 
@@ -132,7 +132,7 @@ def bridge_legacy_updater(release):
     stage = release.parent
     if release.name != 'release' or stage.parent != LEGACY_STAGING or (stage/'.switching').exists():
         return
-    if not re.fullmatch(r'update-v[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9_-]+', stage.name):
+    if not re.fullmatch(r'update-v[0-9]+\.[0-9]+(?:\.[0-9]+)?-[A-Za-z0-9_-]+', stage.name):
         raise ValueError('invalid legacy update transaction')
     safe(LEGACY_STAGING)
     safe(stage)

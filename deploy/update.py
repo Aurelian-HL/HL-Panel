@@ -12,7 +12,6 @@ import re
 import shlex
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tarfile
@@ -27,14 +26,12 @@ STATE = Path('/var/lib/hl-panel')
 BACKUPS = Path('/var/backups/hl-panel')
 SYSTEMD_UNITS = Path('/etc/systemd/system')
 SERVICE = 'hl-panel-control-api.service'
-CLEANUP_UNITS = ('hl-panel-backup-cleanup.service', 'hl-panel-backup-cleanup.timer')
-BACKUP_NAME = re.compile(r'^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?-([0-9]{8}T[0-9]{6}Z)-[0-9a-f]{6}$')
 API = 'https://api.github.com/repos/Aurelian-HL/HL-Panel'
 REPO = 'https://github.com/Aurelian-HL/HL-Panel'
 # Installed binaries may carry a build channel suffix (for example
 # ``v0.1.95-vless-business-20261016``). Release targets remain plain semver,
 # while comparisons use the numeric prefix so those builds can be upgraded.
-TAG = re.compile(r'^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$')
+TAG = re.compile(r'^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.(0|[1-9][0-9]*))?(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$')
 WRAPPER = '#!/usr/bin/env bash\n# Managed by HL-panel.\nset -Eeuo pipefail\nexec python3 /opt/hl-panel/current/deploy/update.py "$@"\n'
 APP_LOCATIONS = Path('/etc/nginx/snippets/hl-panel-app-locations.conf')
 API_PROXY = Path('/etc/nginx/snippets/hl-panel-api-proxy.conf')
@@ -138,8 +135,8 @@ def request(url, limit=2*1024*1024):
 
 def version_tuple(value):
     match = TAG.fullmatch(value)
-    require(match is not None, '仅支持 v数字.数字.数字 的正式版本')
-    return tuple(int(part) for part in match.groups())
+    require(match is not None, '仅支持 v数字.数字 或 v数字.数字.数字 的正式版本')
+    return tuple(int(part or 0) for part in match.groups())
 
 
 def private_regular(path):
@@ -642,6 +639,7 @@ def rollback(backup):
     require(backup.parent==BACKUPS and backup.stat().st_uid==0 and not backup.stat().st_mode&0o077,'备份路径必须是 root 私有的 HL-panel 备份目录')
     private_regular(backup/'update-state.json')
     state=json.loads((backup/'update-state.json').read_text())
+    write_json_atomic(backup/'update-result.json', {'status':'failed','at_utc':datetime.now(timezone.utc).isoformat()})
     old=Path(state['previous_target'])
     require(old.parent==ROOT/'releases' and (old/'bin/control-api').is_file(),'旧版本路径无效')
     database,origin=configuration()
@@ -650,9 +648,11 @@ def rollback(backup):
         run(['systemctl','stop',SERVICE])
         restore_subscription_nginx(backup)
         restore_host_metrics(backup)
-        restore_backup_cleanup_channel(backup)
         restore_web_update_channel(backup)
         restore_domain_access(backup)
+        maintenance = backup/'retention-installer.py'
+        if maintenance.is_file():
+            run([sys.executable,str(maintenance),'--rollback',str(backup)])
         with (backup/'database.dump').open('rb') as stream:
             run(['runuser','-u','postgres','--','pg_restore','--clean','--if-exists','--exit-on-error','--single-transaction','--dbname='+database],input_file=stream)
         manifest = run(['pg_restore','--list',str(backup/'database.dump')]).decode('utf-8')
@@ -669,222 +669,11 @@ def rollback(backup):
         raise
 
 
-def managed_backup_path(path, directory=False):
-    """Retention only touches private root-owned, non-linked updater artifacts."""
-    info = path.lstat()
-    require((stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode))
-            and info.st_uid == 0 and not info.st_mode & 0o077
-            and (directory or info.st_nlink == 1), '备份不是受管私有文件，保留不清理')
-    return info
-
-
-def open_backup_inodes():
-    inodes = set()
-    # Run as root; fail closed if a live process cannot be inspected.
-    for process in Path('/proc').iterdir():
-        if not process.name.isdigit():
-            continue
-        try:
-            for descriptor in (process/'fd').iterdir():
-                try:
-                    info = descriptor.stat()
-                    inodes.add((info.st_dev, info.st_ino))
-                except FileNotFoundError:
-                    pass
-        except FileNotFoundError:
-            pass
-    return inodes
-
-
-def retention_candidate(path):
-    match = BACKUP_NAME.fullmatch(path.name)
-    if not match or path.parent != BACKUPS:
-        return None
-    managed_backup_path(path, True)
-    if any((path/name).exists() or (path/name).is_symlink() for name in
-           ('KEEP', '.keep', 'update-in-progress', 'pruned-backup.json')):
-        return None
-    for name in ('update-state.json', 'rollback.py', 'rollback.sh', 'config-state.tar.gz', 'database.dump', 'release.tar.gz'):
-        managed_backup_path(path/name)
-    state_path = path/'update-state.json'
-    require(state_path.stat().st_size <= 65536, '备份记录过大，保留')
-    state = json.loads(state_path.read_text())
-    old = Path(state['previous_target'])
-    require(old.parent == ROOT/'releases' and old.is_dir() and not old.is_symlink()
-            and (old/'bin/control-api').is_file(), '回滚程序缺失，保留备份')
-    # A valid legacy dump cannot prove that its update actually completed.
-    result_path = path/'update-result.json'
-    managed_backup_path(result_path)
-    require(result_path.stat().st_size <= 65536, '备份完成记录过大，保留')
-    require(json.loads(result_path.read_text()).get('status') == 'complete', '失败、中断或未确认完成的备份必须保留')
-    for name, key in (('database.dump','database_sha256'),('release.tar.gz','release_sha256'),('config-state.tar.gz','config_sha256')):
-        require(re.fullmatch('[0-9a-f]{64}', state.get(key,'')) and digest(path/name) == state[key], '备份校验不一致，保留')
-    run(['pg_restore','--list',str(path/'database.dump')])
-    return match[1]
-
-
-def prune_backups(protected=None, dry_run=False):
-    """Keep the newest two verified rollback points; never delete directories or keys."""
-    result = {'keep':2, 'dry_run':dry_run, 'removed':[], 'kept':[], 'skipped':[], 'bytes_freed':0}
-    if not BACKUPS.exists():
-        return result
-    managed_backup_path(BACKUPS, True)
-    candidates = []
-    for path in BACKUPS.iterdir():
-        if not BACKUP_NAME.fullmatch(path.name):
-            continue
-        try:
-            stamp = retention_candidate(path)
-            if stamp:
-                candidates.append((stamp,path))
-            else:
-                result['skipped'].append(path.name)
-        except (OSError, ValueError, KeyError, TypeError, UpdateError):
-            result['skipped'].append(path.name)
-    candidates.sort(reverse=True)
-    keep = {p for _,p in candidates[:2]}
-    if protected is not None:
-        keep.add(protected)
-    current = (ROOT/'current').resolve()
-    for _,path in candidates:
-        if current == ROOT/'releases'/path.name:
-            keep.add(path)
-    result['kept'] = sorted(p.name for p in keep)
-    # No deletion is permitted unless two independently usable rollback points exist.
-    if len(candidates) < 3:
-        return result
-    busy = open_backup_inodes()
-    for _,path in candidates:
-        if path in keep:
-            continue
-        files = [path/'database.dump', path/'release.tar.gz']
-        snapshots = [managed_backup_path(f) for f in files]
-        if any((s.st_dev,s.st_ino) in busy for s in snapshots):
-            result['skipped'].append(path.name)
-            continue
-        size = sum(s.st_size for s in snapshots)
-        record = {'status':'planned', 'removed_files':[f.name for f in files], 'bytes':size,
-                  'at_utc':datetime.now(timezone.utc).isoformat()}
-        if not dry_run:
-            write_json_atomic(path/'pruned-backup.json', record)
-            for file,original in zip(files,snapshots):
-                now = managed_backup_path(file)
-                require((now.st_dev,now.st_ino,now.st_size,now.st_mtime_ns) ==
-                        (original.st_dev,original.st_ino,original.st_size,original.st_mtime_ns), '清理前文件发生变化，停止清理')
-                require((now.st_dev,now.st_ino) not in open_backup_inodes(), '备份正在使用，停止清理')
-                file.unlink()
-            record['status'] = 'complete'
-            write_json_atomic(path/'pruned-backup.json', record)
-        result['removed'].append(path.name)
-        result['bytes_freed'] += size
-    return result
-
-
-def tree_bytes(path):
-    total = 0
-    if path.exists():
-        for parent, _, names in os.walk(path, followlinks=False):
-            for name in names:
-                info = (Path(parent)/name).lstat()
-                if stat.S_ISREG(info.st_mode):
-                    total += info.st_size
-    return total
-
-
-def check_update_space(database, archive_bytes, extracted_bytes):
-    """Check each distinct filesystem before download and again before stopping."""
-    raw = run(['runuser','-u','postgres','--','psql','-XAt','--dbname='+database,
-               '-c', 'SELECT pg_database_size(current_database()); SHOW data_directory;']).decode().splitlines()
-    require(len(raw) == 2 and raw[0].isdigit() and Path(raw[1]).is_absolute(), '无法检查数据库磁盘容量，未停止服务')
-    database_bytes = int(raw[0])
-    planned = [(BACKUPS, archive_bytes + database_bytes + tree_bytes(CONFIG) + tree_bytes(STATE) + 64*1024*1024),
-               (ROOT, extracted_bytes), (Path(raw[1]), database_bytes)]
-    disks = {}
-    for path,size in planned:
-        while not path.exists():
-            path = path.parent
-        device = path.stat().st_dev
-        disk = disks.setdefault(device, [path,0])
-        disk[1] += size
-    for path,size in disks.values():
-        usage = shutil.disk_usage(path)
-        reserve = max(512*1024*1024, usage.total//20)
-        require(usage.free >= size + reserve, '磁盘空间不足，当前服务未停止；请清理旧备份或扩容后重试')
-
-
-def backup_cleanup_channel(destination, backup):
-    changes = []
-    for name in CLEANUP_UNITS:
-        source, target = destination/'deploy/systemd'/name, SYSTEMD_UNITS/name
-        require(source.is_file() and not source.is_symlink(), '发布包缺少每周备份清理服务')
-        added = not (target.exists() or target.is_symlink())
-        if not added:
-            private_regular(target)
-            require(target.read_text().startswith('# Managed by HL-panel:'), '备份清理服务已由其他程序管理，未覆盖')
-            shutil.copyfile(target,backup/name)
-        changes.append({'name':name,'added':added,'enabled':systemd_enabled_state(name),
-                        'active':systemd_active_state(name),'installed_sha256':digest(source)})
-    write_json_atomic(backup/'backup-cleanup-units.json',changes)
-    for name in CLEANUP_UNITS:
-        source, target = destination/'deploy/systemd'/name, SYSTEMD_UNITS/name
-        pending = target.with_name('.'+name+'-'+str(os.getpid()))
-        require(not pending.exists() and not pending.is_symlink(), '备份清理临时文件被占用')
-        try:
-            shutil.copyfile(source,pending); pending.chmod(0o644); pending.replace(target)
-        finally:
-            pending.unlink(missing_ok=True)
-    run(['systemctl','daemon-reload'])
-
-
-def restore_backup_cleanup_channel(backup):
-    journal = backup/'backup-cleanup-units.json'
-    if not journal.exists():
-        return
-    private_regular(journal)
-    changes = json.loads(journal.read_text())
-    require(isinstance(changes,list) and len(changes)==2 and {c.get('name') for c in changes}==set(CLEANUP_UNITS), '备份清理恢复记录无效')
-    for c in changes:
-        require(type(c.get('added')) is bool and type(c.get('active')) is bool and isinstance(c.get('enabled'),str), '备份清理恢复状态无效')
-        target = SYSTEMD_UNITS/c['name']
-        if target.exists() or target.is_symlink():
-            private_regular(target)
-            # If installation stopped before this file was replaced, it may still be its saved original.
-            require(digest(target)==c['installed_sha256'] or (not c['added'] and digest(target)==digest(backup/c['name'])), '备份清理配置已被修改，拒绝覆盖')
-        if not c['added']:
-            private_regular(backup/c['name'])
-    # A copy error may have occurred before either new unit was installed.
-    # Missing added units must not prevent program/database rollback.
-    if (SYSTEMD_UNITS/CLEANUP_UNITS[1]).exists():
-        run(['systemctl','disable','--now',CLEANUP_UNITS[1]])
-    if (SYSTEMD_UNITS/CLEANUP_UNITS[0]).exists():
-        run_best_effort(['systemctl','stop',CLEANUP_UNITS[0]])
-    for c in changes:
-        target=SYSTEMD_UNITS/c['name']
-        if c['added']:
-            target.unlink(missing_ok=True)
-        else:
-            shutil.copyfile(backup/c['name'],target); target.chmod(0o644)
-    run(['systemctl','daemon-reload'])
-    for c in changes:
-        if not c['added']:
-            restore_systemd_unit_state(c['name'],c['enabled'],c['active'])
-
-
-def mark_failed_update(backup):
-    # ENOSPC may be the original failure. Recording it must not prevent rollback.
-    try:
-        write_json_atomic(backup/'update-result.json', {'status':'failed','at_utc':datetime.now(timezone.utc).isoformat()})
-    except OSError:
-        pass
-
-
 def main():
     parser=argparse.ArgumentParser(description='保留数据更新 HL-panel；不会重装或重置管理员密码')
     parser.add_argument('--version',default='latest')
     parser.add_argument('--check',action='store_true')
     parser.add_argument('--rollback',type=Path)
-    parser.add_argument('--prune-backups',action='store_true')
-    parser.add_argument('--dry-run',action='store_true')
     args=parser.parse_args()
     require(os.geteuid()==0,'请使用 root 执行')
     require(platform.machine() in ('x86_64','amd64'),'自动更新仅支持 Linux amd64')
@@ -897,11 +686,6 @@ def main():
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             raise UpdateError('已有更新任务运行，请勿重复执行') from None
-        require(not args.dry_run or args.prune_backups, '--dry-run 仅用于备份清理预览')
-        require(not (args.prune_backups and (args.rollback or args.check or args.version != 'latest')), '备份清理不能与升级或回滚同时指定')
-        if args.prune_backups:
-            print(json.dumps(prune_backups(dry_run=args.dry_run),ensure_ascii=False))
-            return
         if args.rollback:
             rollback(args.rollback)
             return
@@ -926,10 +710,6 @@ def main():
             return
         require(target_version>version_tuple(old_version),'不允许降级；请使用对应备份中的回滚命令')
         check_service_launch()
-        print('[HL-panel 更新] 旧备份检查：'+json.dumps(prune_backups(),ensure_ascii=False),flush=True)
-        asset_size = next((a.get('size') for a in metadata.get('assets',[]) if a.get('name')=='hl-panel-linux-amd64.tar.gz'), None)
-        require(type(asset_size) is int and 0 < asset_size <= 256*1024*1024, '发布包大小信息无效')
-        check_update_space(database, asset_size, 1024*1024*1024)
         updater=Path('/usr/local/sbin/hl-panel-update')
         if updater.exists() or updater.is_symlink():
             private_regular(updater)
@@ -958,7 +738,6 @@ def main():
             check_candidate_license(destination)
             # Recheck after download/preflight: startup settings may have changed.
             check_service_launch()
-            check_update_space(database, 0, 0)
             # Domains, TLS and custom routes remain intact. A bounded subscription
             # location is added below, with its own backup and rollback.
             # Runtime/schema changes are handled by the verified new binaries.
@@ -968,13 +747,13 @@ def main():
             # Freeze the writer before copying state. Otherwise the archive key
             # could first appear after the filesystem backup but before pg_dump,
             # leaving committed encrypted sources without their matching key.
-            with tarfile.open(backup/'config-state.tar.gz','w:gz',compresslevel=9) as saved:
+            with tarfile.open(backup/'config-state.tar.gz','w:gz') as saved:
                 saved.add(CONFIG,arcname='etc/hl-panel')
                 if STATE.is_dir():
                     saved.add(STATE,arcname='var/lib/hl-panel')
             backup_service_archive_key(backup)
             with (backup/'database.dump').open('wb') as stream:
-                run(['runuser','-u','postgres','--','pg_dump','-Fc','-Z','9','--dbname='+database],output=stream)
+                run(['runuser','-u','postgres','--','pg_dump','-Fc','--dbname='+database],output=stream)
             require((backup/'database.dump').stat().st_size>0,'数据库备份为空')
             with (backup/'database-manifest.txt').open('wb') as stream:
                 run(['pg_restore','--list',str(backup/'database.dump')],output=stream)
@@ -993,15 +772,16 @@ def main():
             host_metrics_update(destination, backup)
             migration_domain_access(backup)
             web_update_channel(destination, backup)
-            backup_cleanup_channel(destination, backup)
+            run([sys.executable,str(destination/'deploy/install-backup-retention.py'),'--release',str(destination),'--backup',str(backup)])
             switch(destination)
             run(['systemctl','enable','--now','hl-panel-update.socket'])
-            run(['systemctl','enable','--now',CLEANUP_UNITS[1]])
             run(['systemctl','start',SERVICE])
             healthy(origin,target)
+            updater.write_text(WRAPPER)
+            updater.chmod(0o755)
+            write_json_atomic(backup/'update-result.json', {'status':'complete','at_utc':datetime.now(timezone.utc).isoformat()})
         except Exception:
             if (backup/'update-state.json').is_file():
-                mark_failed_update(backup)
                 print('[HL-panel 更新] 新版本未通过检查，正在恢复升级前程序与数据库。',flush=True)
                 rollback(backup)
             else:
@@ -1009,11 +789,6 @@ def main():
             raise
         updater.write_text(WRAPPER)
         updater.chmod(0o755)
-        write_json_atomic(backup/'update-result.json', {'status':'complete','at_utc':datetime.now(timezone.utc).isoformat()})
-        try:
-            print('[HL-panel 更新] 备份轮换：'+json.dumps(prune_backups(protected=backup),ensure_ascii=False),flush=True)
-        except (OSError, UpdateError):
-            print('[HL-panel 更新] 旧备份清理未完成，备份已保留；不影响本次升级。',flush=True)
         print('[HL-panel 更新] 成功：'+old_version+' → '+target)
         print('备份目录：'+str(backup))
         print('回滚命令：bash '+str(backup/'rollback.sh'))

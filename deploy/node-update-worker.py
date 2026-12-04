@@ -19,11 +19,11 @@ import time
 ROOT = Path('/opt/hl-panel')
 STATE = Path('/var/lib/hl-panel-node-update')
 UUID = re.compile(r'[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}')
-TAG = re.compile(r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)')
+TAG = re.compile(r'v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*))?')
 SHA = re.compile(r'[a-f0-9]{64}')
 # Accept the old receipt during an upgrade from an already-running worker.
 # New installers stage replacements privately next to the installed programs.
-BACKUP = re.compile(r'(?:/var/backups/hl-panel-node/update-v|/opt/hl-panel/\.node-update-v)[0-9]+\.[0-9]+\.[0-9]+-[A-Za-z0-9_-]+')
+BACKUP = re.compile(r'(?:/var/backups/hl-panel-node/update-v|/opt/hl-panel/\.node-update-v)[0-9]+\.[0-9]+(?:\.[0-9]+)?-[A-Za-z0-9_-]+')
 LOCK = threading.RLock()
 ACTIVE = {'running', 'verifying', 'uncertain'}
 EXECUTING = False
@@ -305,7 +305,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         # A compromised unprivileged process cannot install an arbitrary binary.
                         current = subprocess.run([str(ROOT / 'edge-agent'), '--version'], capture_output=True, timeout=5)
                         installed = current.stdout.decode().strip()
-                        if current.returncode or not TAG.fullmatch(installed) or tuple(map(int, value['version'][1:].split('.'))) < tuple(map(int, installed[1:].split('.'))):
+                        if current.returncode or not TAG.fullmatch(installed) or tuple((list(map(int, value['version'][1:].split('.')))+[0])[:3]) < tuple((list(map(int, installed[1:].split('.')))+[0])[:3]):
                             self.respond(409, {})
                             return
                         task = dict(value, state='running', phase='download', backup_directory='')

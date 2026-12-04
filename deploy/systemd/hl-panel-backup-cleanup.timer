@@ -1,0 +1,10 @@
+# Managed by HL-panel: conservative backup retention.
+[Unit]
+Description=Weekly HL-Panel verified old backup cleanup
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00 Asia/Shanghai
+RandomizedDelaySec=30m
+Persistent=true
+Unit=hl-panel-backup-cleanup.service
+[Install]
+WantedBy=timers.target
