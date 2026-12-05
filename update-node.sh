@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
+set +x
 # Download updater and verifier from one immutable tag. No enrollment token.
 [[ $(id -u) == 0 ]] || { echo '请使用 root 执行节点更新。' >&2; exit 1; }
 version=""
@@ -42,4 +43,25 @@ for source in update-node.py update.py; do
   curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 60 \
     "https://raw.githubusercontent.com/Aurelian-HL/HL-Panel/$version/deploy/$source" -o "$temporary/$source"
 done
-python3 "$temporary/update-node.py" --version "$version" "${repair[@]}"
+# Check the runner's accounting rollback support before importing its code.
+python3 -I - "$temporary/update-node.py" <<'PY'
+import ast, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+try:
+    tree = ast.parse(p.read_bytes())
+    assignments = {n.targets[0].id: n.value.value for n in tree.body
+                   if isinstance(n, ast.Assign) and len(n.targets) == 1
+                   and isinstance(n.targets[0], ast.Name) and isinstance(n.value, ast.Constant)}
+    guard = assignments.get('USAGE_ROLLBACK_GUARD')
+    if type(guard) is not int or guard < 4:
+        raise ValueError('incompatible accounting rollback')
+except (OSError, SyntaxError, ValueError):
+    raise SystemExit('该版本的更新器不支持当前计量回滚保护，当前节点未改变。')
+PY
+python3 -I - "$temporary/update-node.py" --version "$version" "${repair[@]}" <<'PY'
+import pathlib, runpy, sys
+script = pathlib.Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(script.parent))
+sys.argv = sys.argv[1:]
+runpy.run_path(str(script), run_name='__main__')
+PY

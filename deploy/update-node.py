@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Update bundled node binaries without re-enrolling or replacing state."""
+"""Update node programs while retaining the installed Xray and node state."""
 import argparse
 import fcntl
 import json
@@ -21,10 +21,10 @@ STATE = Path('/var/lib/hl-panel-edge')
 SERVICE = 'hl-panel-edge-agent.service'
 METRICS_OVERRIDE = Path('/etc/systemd/system/hl-panel-edge-agent.service.d/20-host-metrics.conf')
 METRICS_CONTENT = '# Managed by HL-panel: allow interface metrics.\n[Service]\nRestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK\n'
-FILES = {'edge-agent':'bin/edge-agent', 'node-engines/xray':'bin/xray', 'node-engines/gost':'bin/gost'}
+FILES = {'edge-agent':'bin/edge-agent', 'node-engines/gost':'bin/gost'}
 MAINTENANCE_UNITS = ('hl-panel-node-update.socket', 'hl-panel-node-update.service',
                      'hl-panel-port-reservation.socket', 'hl-panel-port-reservation@.service')
-USAGE_ROLLBACK_GUARD = 3
+USAGE_ROLLBACK_GUARD = 4
 
 
 def verify_maintenance_assets(release):
@@ -150,12 +150,6 @@ def result(state, backup=None):
         os.replace(name,RESULT_FILE)
 
 
-def verify_xray_version(binary):
-    # Reject an untested handshake change before stopping the current service.
-    require(run([str(binary), 'version']).startswith(b'Xray 26.7.28 '),
-            'Xray 版本未通过旧客户端兼容验收；要求 26.7.28，当前节点未停止')
-
-
 def configure_tcp_bbr(release):
     # Run only the checksum-verified release helper, after a successful update.
     # It restores failed sysctl writes in memory and never restarts an engine. A kernel
@@ -275,15 +269,27 @@ def restore_metrics(backup):
 
 
 def require_usage_rollback_compatible(binary):
-    """Never give compressed durable checkpoints to a pre-V3 Agent."""
+    """Preserve journal, recovery witness and emergency escrow compatibility."""
     path = STATE/'usage-journal.json'
     require(not path.is_symlink(), '计量账本不能为链接；保留当前程序和回滚目录')
+    recovery = path.with_name(path.name + '.recovery')
+    escrow = path.with_name(path.name + '.stop-checkpoint')
+    require(not recovery.is_symlink() and not escrow.is_symlink(), '计量恢复文件不能为链接；保留当前程序和恢复证据')
+    has_recovery = recovery.exists() or escrow.exists()
+    if has_recovery:
+        try:
+            result = subprocess.run([str(binary), '--usage-recovery-version'], capture_output=True, timeout=10)
+            compatible = result.returncode == 0 and result.stdout.strip() == b'1'
+        except (OSError, subprocess.TimeoutExpired):
+            compatible = False
+        require(compatible, '存在计量恢复证据或停用封存，程序必须支持恢复格式 V1；保留当前程序、账本及恢复证据')
     try:
         with path.open('rb') as stream:
             raw = stream.read(8 * 1024 * 1024 + 1)
         require(len(raw) <= 8 * 1024 * 1024, '计量账本超出检查范围；保留当前程序和回滚目录')
         journal = json.loads(raw)
     except FileNotFoundError:
+        require(not has_recovery, '计量主文件缺失但恢复证据仍存在；先用当前兼容程序恢复，禁止重置账本')
         for suffix in ('.segments', '.checkpoints'):
             directory = path.with_name(path.name + suffix)
             require(not directory.is_symlink() and (not directory.exists() or
@@ -313,6 +319,10 @@ def rollback(backup):
     for name in FILES:
         require(digest(backup/name) == manifest['files'][name], '备份文件摘要不符')
     require_usage_rollback_compatible(backup/'edge-agent')
+    runner = backup/'rollback-runner.py'
+    if not runner.exists():
+        runner = backup/'update-node.py'
+    private_regular(runner)
     run(['systemctl','stop',SERVICE])
     try:
         # Shutdown may append a final V3 checkpoint after the first inspection.
@@ -332,7 +342,7 @@ def rollback(backup):
         install_config(backup/'edge-agent.json')
     for name in FILES:
         install(backup/name,ROOT/name)
-    install(backup/'update-node.py',ROOT/'update-node.py')
+    install(runner,ROOT/'update-node.py')
     install(backup/'update.py',ROOT/'update.py')
     start_service()
     active()
@@ -373,7 +383,7 @@ def main():
             return
         config=json.loads(CONFIG.read_text())
         require(config.get('engine_mode')=='mixed' and config.get('data_dir')==str(STATE), '不支持非受管节点配置')
-        require(config.get('xray_binary_path')==str(ROOT/'node-engines/xray') and config.get('gost_binary_path')==str(ROOT/'node-engines/gost'), '引擎路径不是受管安装')
+        require(config.get('gost_binary_path')==str(ROOT/'node-engines/gost'), 'GOST 路径不是受管安装')
         target=args.version
         if target=='latest':
             target=json.loads(request(API+'/releases/latest'))['tag_name']
@@ -404,7 +414,6 @@ def update_programs(args, config, target, backup, legacy):
     extract_verified(archive,release)
     require((release/'deploy/update-node.py').is_file(),'此版本未提供节点升级器')
     verify_maintenance_assets(release)
-    verify_xray_version(release/'bin/xray')
     run([str(release/'bin/gost'),'-V'])
     maintenance = release/'deploy/install-node-update.py'
     # Download/package failures, missing packages and invalid resources must
@@ -442,7 +451,9 @@ def update_programs(args, config, target, backup, legacy):
     for name in ('update-node.py','update.py'):
         source=ROOT/name if (ROOT/name).is_file() else release/'deploy'/name
         shutil.copy2(source,backup/name)
-    shutil.copy2(Path(__file__), backup/'rollback-runner.py')
+    rollback_runner = backup / 'rollback-runner.py'
+    shutil.copyfile(Path(__file__), rollback_runner)
+    rollback_runner.chmod(0o700)
     run([sys.executable, str(legacy_gateway), '--prepare', str(backup/'legacy-gateway'), '--release', str(release)])
     shutil.copy2(legacy_gateway, backup/'legacy-gateway-rollback.py')
     (backup/'manifest.json').write_text(json.dumps(manifest)+'\n')
@@ -450,7 +461,7 @@ def update_programs(args, config, target, backup, legacy):
     if legacy:
         # If the compatibility finalizer cannot start, fail before the service
         # switch. An already-running old worker cannot clean completed files.
-        subprocess.Popen([sys.executable, str(backup/'rollback-runner.py'),
+        subprocess.Popen([sys.executable, str(rollback_runner),
             '--cleanup-task', RESULT_FILE.parent.name, '--transaction', str(backup)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             close_fds=True, start_new_session=True)

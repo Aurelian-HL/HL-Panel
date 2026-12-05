@@ -24,7 +24,7 @@ STATE = Path('/var/lib/hl-panel-edge')
 UNIT = Path('/etc/systemd/system/hl-panel-edge-agent.service')
 CA_FILE = Path('/etc/hl-panel/edge-agent-ca.pem')
 SERVICE = 'hl-panel-edge-agent.service'
-USAGE_ROLLBACK_GUARD = 3
+USAGE_ROLLBACK_GUARD = 4
 
 
 class ReinstallError(Exception):
@@ -120,15 +120,27 @@ def request_reenrollment(origin, context, credential, payload):
 
 
 def require_usage_rollback_compatible(binary):
-    """Keep the same format gate as update-node.py, including old bootstraps."""
+    """Preserve journal, recovery witness and emergency escrow compatibility."""
     path = STATE/'usage-journal.json'
     require(not path.is_symlink(), '计量账本不能为链接；保留当前程序和回滚目录')
+    recovery = path.with_name(path.name + '.recovery')
+    escrow = path.with_name(path.name + '.stop-checkpoint')
+    require(not recovery.is_symlink() and not escrow.is_symlink(), '计量恢复文件不能为链接；保留当前程序和恢复证据')
+    has_recovery = recovery.exists() or escrow.exists()
+    if has_recovery:
+        try:
+            result = subprocess.run([str(binary), '--usage-recovery-version'], capture_output=True, timeout=10)
+            compatible = result.returncode == 0 and result.stdout.strip() == b'1'
+        except (OSError, subprocess.TimeoutExpired):
+            compatible = False
+        require(compatible, '存在计量恢复证据或停用封存，程序必须支持恢复格式 V1；保留当前程序、账本及恢复证据')
     try:
         with path.open('rb') as stream:
             raw = stream.read(8 * 1024 * 1024 + 1)
         require(len(raw) <= 8 * 1024 * 1024, '计量账本超出检查范围；保留当前程序和回滚目录')
         journal = json.loads(raw)
     except FileNotFoundError:
+        require(not has_recovery, '计量主文件缺失但恢复证据仍存在；先用当前兼容程序恢复，禁止重置账本')
         for suffix in ('.segments', '.checkpoints'):
             directory = path.with_name(path.name + suffix)
             require(not directory.is_symlink() and (not directory.exists() or
@@ -204,7 +216,7 @@ def restore_programs(stage):
         start_service()
         raise
     for item in items:
-        if item['destination'] in (str(CONFIG), str(CA_FILE)):
+        if item['destination'] in (str(CONFIG), str(CA_FILE), str(ROOT / 'node-engines/xray')):
             continue
         atomic_install(stage / item['source'], Path(item['destination']), item['mode'], item.get('uid', 0), item.get('gid', 0))
     # Keep the latest confirmed panel address and trust settings, as well as
@@ -245,13 +257,12 @@ def reinstall_staged(args, stage):
     credential = json.loads((STATE / 'credentials.json').read_text())
     require(credential.get('node_id') and credential.get('node_credential'), '现有节点凭据无效')
     require(config.get('data_dir') == str(STATE) and config.get('engine_mode') == 'mixed', '不是受管 mixed 节点安装')
-    require(config.get('xray_binary_path') == str(ROOT / 'node-engines/xray') and config.get('gost_binary_path') == str(ROOT / 'node-engines/gost'), '不是受管引擎路径')
+    require(config.get('gost_binary_path') == str(ROOT / 'node-engines/gost'), 'GOST 路径不是受管安装')
     require(re.fullmatch(r'v[0-9]+\.[0-9]+(?:\.[0-9]+)?', args.version), '版本无效')
     token = os.environ.pop('HL_INSTALL_ENROLLMENT_TOKEN', '')
     require(re.fullmatch(r'[A-Za-z0-9_-]{8,256}', token), '缺少有效注册令牌')
     context = ssl.create_default_context(cafile=args.ca_file or None)
     sources = [(ROOT / 'edge-agent', 'bin/edge-agent', 0o755),
-               (ROOT / 'node-engines/xray', 'bin/xray', 0o755),
                (ROOT / 'node-engines/gost', 'bin/gost', 0o755),
                (ROOT / 'enroll-node.sh', 'deploy/edge-agent/enroll.sh', 0o700),
                (ROOT / 'reinstall-node.py', 'deploy/reinstall-node.py', 0o700),
@@ -262,8 +273,6 @@ def reinstall_staged(args, stage):
             private_file(destination)
     # Reject an incompatible candidate before changing the confirmed registration.
     require_usage_rollback_compatible(args.release / 'bin/edge-agent')
-    require(run([str(args.release / 'bin/xray'), 'version']).startswith(b'Xray 26.7.28 '),
-            'Xray 版本未通过旧客户端兼容验收；要求 26.7.28，当前节点未停止')
     run([str(args.release / 'bin/gost'), '-V'])
     run([sys.executable, str(args.release / 'deploy/install-node-update.py'), str(args.release),
          '--preflight', '--install-missing'])
@@ -318,7 +327,7 @@ def reinstall_staged(args, stage):
     request_reenrollment(args.panel_url, context, credential, {'token': token, 'hostname': socket.gethostname(),
         'dial_host': args.node_address, 'platform': 'linux', 'architecture': 'amd64', 'agent_version': args.version, 'capabilities': []})
     token = ''
-    print('[HL-panel 节点] 注册已确认，保留节点身份，更新 Agent、探针及双引擎…', flush=True)
+    print('[HL-panel 节点] 注册已确认，保留节点身份和 Xray，正在更新节点程序…', flush=True)
     (stage / '.switching').touch(mode=0o600)
     try:
         run(['systemctl', 'stop', SERVICE])

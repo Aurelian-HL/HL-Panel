@@ -60,7 +60,13 @@ def validate():
 
 def prepare_lock():
     validate()
-    ROOT.mkdir(mode=0o755, parents=False, exist_ok=True)
+    # A newly created program directory must be traversable by hl-edge even
+    # when the root installer inherits a private umask. Keep existing modes.
+    previous_umask = os.umask(0o022)
+    try:
+        ROOT.mkdir(mode=0o755, exist_ok=True)
+    finally:
+        os.umask(previous_umask)
     descriptor = os.open(ROOT / '.node-update.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     os.close(descriptor)
 

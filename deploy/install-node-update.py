@@ -14,11 +14,16 @@ import tempfile
 
 ROOT = Path('/opt/hl-panel')
 UNITS = Path('/etc/systemd/system')
+CONFIG = Path('/etc/hl-panel/edge-agent.json')
 NAMES = ('node-update-worker.py', 'update.py', 'update-node.py', 'reserve-node-ports.py')
 UNIT_NAMES = ('hl-panel-node-update.socket', 'hl-panel-node-update.service',
               'hl-panel-port-reservation.socket', 'hl-panel-port-reservation@.service')
 TC_NAME = '30-traffic-control.conf'
 SHUTDOWN_NAME = '20-graceful-shutdown.conf'
+EDGE_UNIT = 'hl-panel-edge-agent.service'
+LEGACY_CORE_CHECK = 'xray-core-lock.py'
+LEGACY_CORE_DROPIN = '25-xray-core-lock.conf'
+LEGACY_CORE_HOOK = b'ExecStartPre=+/usr/bin/python3 -I /opt/hl-panel/xray-core-lock.py --config /etc/hl-panel/edge-agent.json'
 SHUTDOWN_CONTENT = b'[Service]\nKillMode=mixed\nTimeoutStopSec=15s\n'
 ASSET_NAMES = ('geoip.dat', 'geosite.dat')
 LEGACY_STAGING = Path('/var/backups/hl-panel-node')
@@ -61,7 +66,7 @@ def bootstrap_usage_upgrade_runner(release, script, arguments):
             target[name] = data
     tree = ast.parse(new['update-node.py'])
     if not any(isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'USAGE_ROLLBACK_GUARD' for t in node.targets)
-               and isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= 3 for node in tree.body):
+               and isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= 4 for node in tree.body):
         raise ValueError('candidate updater lacks usage guard')
     if old == new:
         return True
@@ -105,7 +110,8 @@ def require_usage_upgrade_runner(release=None, bootstrap=False):
         # Disk contents can be newer than the code running in the parent.
         # Only the guarded parent's subprocess call can issue its own PID
         # marker. An inherited marker from an earlier process is not valid.
-        live_guard = os.environ.get('HL_NODE_USAGE_ROLLBACK_GUARD') == '3:' + str(os.getppid())
+        marker = os.environ.get('HL_NODE_USAGE_ROLLBACK_GUARD', '').split(':')
+        live_guard = len(marker) == 2 and marker[0].isdigit() and int(marker[0]) >= 4 and marker[1] == str(os.getppid())
         if not script.is_absolute():
             script = parent / 'cwd' / script
         try:
@@ -116,7 +122,7 @@ def require_usage_upgrade_runner(release=None, bootstrap=False):
             tree = ast.parse(raw)
             guarded = any(isinstance(node, ast.Assign) and
                           any(isinstance(target, ast.Name) and target.id == 'USAGE_ROLLBACK_GUARD' for target in node.targets) and
-                          isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= 3
+                          isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= 4
                           for node in tree.body)
         except (OSError, SyntaxError, ValueError):
             guarded = False
@@ -156,16 +162,17 @@ def bridge_legacy_updater(release):
                      close_fds=True, start_new_session=True)
 
 
-def destinations():
+def destinations(asset_directory):
     return ([(name, ROOT / name, 0o755) for name in NAMES] +
             [(name, UNITS / name, 0o644) for name in UNIT_NAMES] +
-            [(name, ROOT / 'node-engines' / name, 0o644) for name in ASSET_NAMES] +
-            [(name, UNITS / 'hl-panel-edge-agent.service.d' / name, 0o644)
-             for name in (TC_NAME, SHUTDOWN_NAME)])
+            [(name, asset_directory / name, 0o644) for name in ASSET_NAMES] +
+            [(name, UNITS / (EDGE_UNIT + '.d') / name, 0o644)
+             for name in (TC_NAME, SHUTDOWN_NAME, LEGACY_CORE_DROPIN)] +
+            [(EDGE_UNIT, UNITS / EDGE_UNIT, 0o644), (LEGACY_CORE_CHECK, ROOT / LEGACY_CORE_CHECK, 0o755)])
 
 
 def safe_parent(dest):
-    if dest.name in (TC_NAME, SHUTDOWN_NAME) and not dest.parent.exists() and not dest.parent.is_symlink():
+    if dest.name in (TC_NAME, SHUTDOWN_NAME, LEGACY_CORE_DROPIN) and not dest.parent.exists() and not dest.parent.is_symlink():
         safe(dest.parent.parent)
     else:
         safe(dest.parent)
@@ -177,7 +184,7 @@ def safe(path):
 
 
 def command(*args):
-    subprocess.run(list(args), check=True, capture_output=True, timeout=30)
+    return subprocess.run(list(args), check=True, capture_output=True, timeout=30)
 
 
 def replace(source, destination, mode):
@@ -198,10 +205,57 @@ def replace_data(data, destination, mode):
             os.unlink(name)
 
 
+def legacy_core_hooks():
+    unit = UNITS / EDGE_UNIT
+    dropin = UNITS / (EDGE_UNIT + '.d') / LEGACY_CORE_DROPIN
+    cleaned_unit = None
+    if unit.exists() or unit.is_symlink():
+        safe(unit)
+        original = unit.read_bytes()
+        lines = original.splitlines(keepends=True)
+        cleaned = b''.join(line for line in lines if line.rstrip(b'\r\n') != LEGACY_CORE_HOOK)
+        if cleaned != original:
+            cleaned_unit = cleaned
+    if not (dropin.exists() or dropin.is_symlink()):
+        dropin = None
+    else:
+        safe_parent(dropin)
+        safe(dropin)
+        if dropin.read_bytes().splitlines() != [b'[Service]', LEGACY_CORE_HOOK]:
+            raise ValueError('节点已有自定义 Xray 启动检查，需要人工核对；当前服务未切换')
+    return unit, cleaned_unit, dropin
+
+
+def managed_asset_directory(directory):
+    if not directory.is_absolute() or not directory.is_relative_to(ROOT) or directory.resolve(strict=True) != directory:
+        raise ValueError('Xray 目录不属于受管安装；当前服务未切换')
+    path = directory
+    while path != ROOT:
+        safe(path)
+        path = path.parent
+    safe(ROOT)
+    return directory
+
+
+def installed_xray():
+    safe(CONFIG)
+    value = json.loads(CONFIG.read_text()).get('xray_binary_path')
+    if not isinstance(value, str) or not value:
+        raise ValueError('节点配置缺少 Xray 程序路径')
+    binary = Path(value)
+    managed_asset_directory(binary.parent)
+    safe(binary)
+    if not binary.is_file() or not os.access(binary, os.X_OK):
+        raise ValueError('节点现有 Xray 不可执行；当前服务未切换')
+    return binary
+
+
 def snapshot(backup):
+    asset_directory = installed_xray().parent
     backup.mkdir(mode=0o700, exist_ok=False)
-    manifest = {'tc_directory_present': (UNITS / 'hl-panel-edge-agent.service.d').exists()}
-    for name, dest, _ in destinations():
+    manifest = {'tc_directory_present': (UNITS / 'hl-panel-edge-agent.service.d').exists(),
+                'asset_directory': str(asset_directory)}
+    for name, dest, _ in destinations(asset_directory):
         safe_parent(dest)
         if dest.exists() or dest.is_symlink():
             safe(dest)
@@ -220,7 +274,11 @@ def restore(backup):
     safe(backup)
     safe(backup / 'manifest.json')
     manifest = json.loads((backup / 'manifest.json').read_text())
-    for name, dest, _ in destinations():
+    asset_directory = Path(manifest.get('asset_directory', str(ROOT / 'node-engines')))
+    if any(name in manifest for name in ASSET_NAMES):
+        managed_asset_directory(asset_directory)
+    files = destinations(asset_directory)
+    for name, dest, _ in files:
         if name not in manifest:  # Backups created before resource repair support.
             continue
         saved = manifest[name]
@@ -244,7 +302,7 @@ def restore(backup):
             command('systemctl', 'stop', 'hl-panel-port-reservation.socket')
         if not manifest['reservation_enabled']:
             command('systemctl', 'disable', 'hl-panel-port-reservation.socket')
-    for name, dest, _ in destinations():
+    for name, dest, _ in files:
         if name not in manifest:
             continue
         saved = manifest[name]
@@ -252,7 +310,7 @@ def restore(backup):
             if dest.exists():
                 dest.unlink()
         else:
-            if name in (TC_NAME, SHUTDOWN_NAME) and not dest.parent.exists():
+            if name in (TC_NAME, SHUTDOWN_NAME, LEGACY_CORE_DROPIN) and not dest.parent.exists():
                 dest.parent.mkdir(mode=0o755)
             replace(backup / name, dest, saved['mode'])
     tc_directory = UNITS / 'hl-panel-edge-agent.service.d'
@@ -269,7 +327,7 @@ def restore(backup):
         command('systemctl', 'start', 'hl-panel-port-reservation.socket')
 
 
-def asset_plan(release, candidate_only=False):
+def asset_plan(release, binary, candidate_only=False):
     """Only missing/empty resources are repaired; existing custom data is retained."""
     planned = {}
     for name in ASSET_NAMES:
@@ -280,7 +338,7 @@ def asset_plan(release, candidate_only=False):
         if candidate_only:
             planned[name] = source
             continue
-        dest = ROOT / 'node-engines' / name
+        dest = binary.parent / name
         if dest.exists() or dest.is_symlink():
             safe_parent(dest)
             safe(dest)
@@ -292,12 +350,13 @@ def asset_plan(release, candidate_only=False):
 
 def preflight(release, install_missing=False, candidate_only=False):
     """No service stops, enrollment changes, or interface/filter writes."""
-    binary = release / 'bin/xray'
-    safe(binary)
-    identity = subprocess.run([str(binary), 'version'], check=True, capture_output=True, timeout=15)
-    if not identity.stdout.startswith(b'Xray 26.7.28 '):
-        raise ValueError('Xray must remain pinned to 26.7.28')
-    planned = asset_plan(release, candidate_only=candidate_only)
+    if candidate_only:
+        binary = release / 'bin/xray'
+        safe(binary)
+    else:
+        legacy_core_hooks()
+        binary = installed_xray()
+    planned = asset_plan(release, binary, candidate_only=candidate_only)
     # Exercise the parser with the exact mix of retained and repaired data.
     # This detects truncation/corruption instead of treating file existence as health.
     with tempfile.TemporaryDirectory(prefix='hl-node-resource-check-') as directory:
@@ -327,12 +386,13 @@ def preflight(release, install_missing=False, candidate_only=False):
 
 def repair_assets(release):
     planned = preflight(release, install_missing=True)
+    asset_directory = installed_xray().parent
     changed = []
     with tempfile.TemporaryDirectory(prefix='hl-node-resource-backup-') as directory:
         backup = Path(directory)
         try:
             for name, source in planned.items():
-                dest = ROOT / 'node-engines' / name
+                dest = asset_directory / name
                 if source == dest:
                     continue
                 safe_parent(dest)
@@ -365,8 +425,9 @@ def install(release):
     safe(helper)
     if not helper.is_file():
         raise ValueError('missing traffic-control provisioner')
-    for name, dest, _ in destinations():
-        if name not in (TC_NAME, SHUTDOWN_NAME):
+    files = destinations(installed_xray().parent)
+    for name, dest, _ in files:
+        if name in sources:
             safe(sources[name])
             if not sources[name].is_file():
                 raise ValueError('invalid release')
@@ -374,17 +435,18 @@ def install(release):
         if dest.exists() or dest.is_symlink():
             safe(dest)
     planned = preflight(release, install_missing=True)
+    unit, cleaned_unit, dropin = legacy_core_hooks()
     command('systemd-analyze', 'verify', *(str(sources[name]) for name in UNIT_NAMES))
     with tempfile.TemporaryDirectory(prefix='hl-node-maintenance-') as directory:
         backup = Path(directory) / 'backup'
         snapshot(backup)
         try:
-            for name, dest, mode in destinations():
+            for name, dest, mode in files:
                 if name == SHUTDOWN_NAME:
                     dest.parent.mkdir(mode=0o755, exist_ok=True)
                     replace_data(SHUTDOWN_CONTENT, dest, mode)
                     continue
-                if name != TC_NAME:
+                if name in sources:
                     if name in ASSET_NAMES and planned[name] == dest:
                         continue
                     replace(sources[name], dest, mode)
@@ -393,7 +455,17 @@ def install(release):
             # no root pre-start command or extra service restart is needed.
             subprocess.run([sys.executable, '-I', str(helper), '--service-defaults', '--install-missing'],
                            check=True, capture_output=True, timeout=360)
+            if cleaned_unit is not None:
+                replace_data(cleaned_unit, unit, unit.stat().st_mode & 0o777)
+            if dropin is not None:
+                dropin.unlink()
             command('systemctl', 'daemon-reload')
+            guard = ROOT / LEGACY_CORE_CHECK
+            if guard.exists() or dropin is not None or cleaned_unit is not None:
+                active_hooks = command('systemctl', 'show', '-p', 'ExecStartPre', '--value', EDGE_UNIT).stdout
+                if LEGACY_CORE_CHECK.encode() in active_hooks:
+                    raise ValueError('节点还有自定义 Xray 启动检查；已保留其脚本')
+                guard.unlink(missing_ok=True)
             command('systemctl', 'enable', '--now', 'hl-panel-port-reservation.socket')
             command('systemctl', 'enable', '--now', 'hl-panel-node-update.socket')
             bridge_legacy_updater(release)

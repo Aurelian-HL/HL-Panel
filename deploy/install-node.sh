@@ -252,7 +252,7 @@ for line in (target/'SHA256SUMS').read_text().splitlines():
     require((target/name).is_file() and digest(target/name) == expected, '文件摘要校验失败')
     verified.add(name)
 require({str(p.relative_to(target)) for p in target.rglob('*') if p.is_file()} == verified | {'SHA256SUMS'}, '存在未校验文件')
-for name in ('bin/edge-agent', 'bin/xray', 'bin/gost', 'deploy/edge-agent/install.sh', 'deploy/edge-agent/enroll.sh', 'deploy/reset-unenrolled-node.py', 'deploy/configure-node-bbr2.py', 'deploy/configure-node-bbr.py', 'deploy/configure-node-traffic-control.py', 'deploy/systemd/hl-panel-edge-agent.service'):
+for name in ('bin/edge-agent', 'bin/xray', 'bin/gost', 'deploy/edge-agent/install.sh', 'deploy/edge-agent/enroll.sh', 'deploy/reset-unenrolled-node.py', 'deploy/install-node-update.py', 'deploy/reinstall-node.py', 'deploy/update-node.py', 'deploy/configure-node-bbr2.py', 'deploy/configure-node-bbr.py', 'deploy/configure-node-traffic-control.py', 'deploy/systemd/hl-panel-edge-agent.service'):
     require(name in verified, '缺少节点安装文件：' + name)
 (target/'bin/edge-agent').chmod(0o755)
 PY
@@ -264,12 +264,6 @@ for asset in bin/xray bin/gost; do
   [[ -f "$release/$asset" ]] || { echo '安装包缺少转发引擎；未修改节点，请使用新版本。' >&2; exit 1; }
   chmod 0755 "$release/$asset"
 done
-python3 - "$release/bin/xray" <<'PY'
-import subprocess, sys
-result = subprocess.run([sys.argv[1], 'version'], capture_output=True, timeout=15)
-if result.returncode or not result.stdout.startswith(b'Xray 26.7.28 '):
-    raise SystemExit('Xray 版本未通过旧客户端兼容验收；要求 26.7.28，未修改节点。')
-PY
 if [[ -e /var/lib/hl-panel-edge/credentials.json ]]; then
   python3 "$release/deploy/install-node-update.py" "$release" --preflight
   [[ -f "$release/deploy/reinstall-node.py" ]] || { echo '该版本不支持重装换组，请先更新面板后重新复制安装命令。' >&2; exit 1; }
