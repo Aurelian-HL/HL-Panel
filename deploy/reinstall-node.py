@@ -18,13 +18,17 @@ import time
 import urllib.error
 import urllib.request
 
+from update import UpdateError, verify_node_usage_compatibility
+
 ROOT = Path('/opt/hl-panel')
+LEGACY_STAGING = Path('/var/backups/hl-panel-node')
 CONFIG = Path('/etc/hl-panel/edge-agent.json')
 STATE = Path('/var/lib/hl-panel-edge')
 UNIT = Path('/etc/systemd/system/hl-panel-edge-agent.service')
 CA_FILE = Path('/etc/hl-panel/edge-agent-ca.pem')
 SERVICE = 'hl-panel-edge-agent.service'
-USAGE_ROLLBACK_GUARD = 4
+USAGE_ROLLBACK_GUARD = 5
+MAINTENANCE_LOCK = None
 
 
 class ReinstallError(Exception):
@@ -48,6 +52,8 @@ def digest(path):
 
 def run(arguments):
     options = {'capture_output': True}
+    if MAINTENANCE_LOCK is not None:
+        options['pass_fds'] = (MAINTENANCE_LOCK,)
     if len(arguments) > 1 and arguments[0] == sys.executable and Path(arguments[1]).name == 'install-node-update.py':
         options['env'] = dict(os.environ, HL_NODE_USAGE_ROLLBACK_GUARD=str(USAGE_ROLLBACK_GUARD) + ':' + str(os.getpid()))
     result = subprocess.run(arguments, **options)
@@ -78,7 +84,8 @@ def atomic_install(source, destination, mode, uid=0, gid=0):
 
 def start_service():
     run(['systemctl', 'daemon-reload'])
-    run(['systemctl', 'reset-failed', SERVICE])
+    # After a clean stop systemd may have unloaded the service.
+    subprocess.run(['systemctl', 'reset-failed', SERVICE], capture_output=True)
     run(['systemctl', 'enable', SERVICE])
     run(['systemctl', 'start', SERVICE])
     for _ in range(15):
@@ -119,49 +126,15 @@ def request_reenrollment(origin, context, credential, payload):
     raise ReinstallError('未收到面板确认，当前节点服务和身份保留；重新运行本次命令可安全恢复，勿改用旧组命令')
 
 
-def require_usage_rollback_compatible(binary):
-    """Preserve journal, recovery witness and emergency escrow compatibility."""
-    path = STATE/'usage-journal.json'
-    require(not path.is_symlink(), '计量账本不能为链接；保留当前程序和回滚目录')
-    recovery = path.with_name(path.name + '.recovery')
-    escrow = path.with_name(path.name + '.stop-checkpoint')
-    require(not recovery.is_symlink() and not escrow.is_symlink(), '计量恢复文件不能为链接；保留当前程序和恢复证据')
-    has_recovery = recovery.exists() or escrow.exists()
-    if has_recovery:
-        try:
-            result = subprocess.run([str(binary), '--usage-recovery-version'], capture_output=True, timeout=10)
-            compatible = result.returncode == 0 and result.stdout.strip() == b'1'
-        except (OSError, subprocess.TimeoutExpired):
-            compatible = False
-        require(compatible, '存在计量恢复证据或停用封存，程序必须支持恢复格式 V1；保留当前程序、账本及恢复证据')
+def require_usage_rollback_compatible(binary, *, for_rollback=False, service_stopped=False):
     try:
-        with path.open('rb') as stream:
-            raw = stream.read(8 * 1024 * 1024 + 1)
-        require(len(raw) <= 8 * 1024 * 1024, '计量账本超出检查范围；保留当前程序和回滚目录')
-        journal = json.loads(raw)
-    except FileNotFoundError:
-        require(not has_recovery, '计量主文件缺失但恢复证据仍存在；先用当前兼容程序恢复，禁止重置账本')
-        for suffix in ('.segments', '.checkpoints'):
-            directory = path.with_name(path.name + suffix)
-            require(not directory.is_symlink() and (not directory.exists() or
-                    (directory.is_dir() and not any(directory.iterdir()))),
-                    '计量主文件缺失但分片仍存在；保留当前程序和回滚目录')
-        return
-    except (OSError, ValueError):
-        raise ReinstallError('无法确认计量格式；保留当前程序和回滚目录') from None
-    version = journal.get('version') if isinstance(journal, dict) else None
-    require(type(version) is int and version in (1, 2, 3), '未知计量格式；保留当前程序和回滚目录')
-    if version < 3:
-        return
-    try:
-        result = subprocess.run([str(binary), '--usage-journal-version'], capture_output=True, timeout=10)
-        compatible = result.returncode == 0 and result.stdout.strip() == b'3'
-    except (OSError, subprocess.TimeoutExpired):
-        compatible = False
-    require(compatible, '当前计量含 V3 压缩检查点，旧程序不兼容；保留当前程序、账本及回滚目录，需使用支持 V3 的修复版恢复')
+        verify_node_usage_compatibility(binary, STATE, current_agent=ROOT/'edge-agent' if for_rollback else None,
+                                        service_stopped=service_stopped)
+    except UpdateError as error:
+        raise ReinstallError(str(error)) from None
 
 
-def restore_programs(stage):
+def restore_programs(stage, *, maintenance_changed=True, recover_connection=False):
     require(stage.parent == ROOT and stage.name.startswith('.node-reinstall-') and not stage.is_symlink(), '不是本次重装临时目录')
     for directory in (ROOT, ROOT / 'node-engines', CONFIG.parent, STATE, UNIT.parent):
         require(not directory.is_symlink(), '受管目录不能是链接')
@@ -203,33 +176,116 @@ def restore_programs(stage):
         require(digest(source_path) == checksum, '临时文件摘要不符')
         seen.add(destination)
     require(str(CONFIG) in seen, '恢复清单缺少节点配置')
-    agent_backups = [stage / item['source'] for item in items if item['destination'] == str(ROOT / 'edge-agent')]
-    require(len(agent_backups) == 1, '恢复清单缺少 Agent 程序')
-    require_usage_rollback_compatible(agent_backups[0])
+    agent = ROOT / 'edge-agent'
+    agent_item = next((item for item in items if item['destination'] == str(agent)), None)
+    require(agent_item is not None, '恢复清单缺少 Agent 程序')
+    agent_backup = stage / agent_item['source']
+    require_usage_rollback_compatible(agent_backup, for_rollback=True)
     private_file(CONFIG, mask=0o027)
     if CA_FILE.exists():
         private_file(CA_FILE, mask=0o027)
-    run(['systemctl', 'stop', SERVICE])
+    maintenance = stage / 'maintenance-rollback.py'
+    restore_maintenance = maintenance_changed and (maintenance.exists() or maintenance.is_symlink())
+    if restore_maintenance:
+        private_file(maintenance)
     try:
-        require_usage_rollback_compatible(agent_backups[0])
+        run(['systemctl', 'stop', SERVICE])
+        require_usage_rollback_compatible(agent_backup, for_rollback=True, service_stopped=True)
+        if recover_connection:
+            restore_connection(stage, items, account.pw_gid)
+        # Keep the latest confirmed panel address and trust settings. Restore
+        # the Agent after its service files and runtime dependencies.
+        kept = (CONFIG, CA_FILE, ROOT / 'node-engines/xray', agent)
+        for item in items:
+            destination = Path(item['destination'])
+            if destination in kept:
+                continue
+            atomic_install(stage / item['source'], destination, item['mode'], item.get('uid', 0), item.get('gid', 0))
+        if restore_maintenance:
+            run([sys.executable, str(maintenance), '--restore', str(stage / 'maintenance')])
+        atomic_install(agent_backup, agent, agent_item['mode'])
     except Exception:
         start_service()
         raise
-    for item in items:
-        if item['destination'] in (str(CONFIG), str(CA_FILE), str(ROOT / 'node-engines/xray')):
-            continue
-        atomic_install(stage / item['source'], Path(item['destination']), item['mode'], item.get('uid', 0), item.get('gid', 0))
-    # Keep the latest confirmed panel address and trust settings, as well as
-    # credentials/usage. A program rollback must not undo a later registration.
-    if (stage / 'maintenance-rollback.py').is_file():
-        private_file(stage / 'maintenance-rollback.py')
-        run([sys.executable, str(stage / 'maintenance-rollback.py'), '--restore', str(stage / 'maintenance')])
     start_service()
+
+
+def install_connection(candidate, candidate_ca, previous_ca, gid):
+    if candidate_ca is not None:
+        atomic_install(candidate_ca, CA_FILE, 0o640, gid=gid)
+    try:
+        atomic_install(candidate, CONFIG, 0o640, gid=gid)
+    except Exception:
+        if candidate_ca is not None:
+            if previous_ca is None:
+                CA_FILE.unlink(missing_ok=True)
+            else:
+                atomic_install(previous_ca, CA_FILE, 0o640, gid=gid)
+        raise
+
+
+def restore_connection(stage, files, gid):
+    saved = {item['destination']: stage / item['source'] for item in files}
+    previous_ca = saved.get(str(CA_FILE))
+    candidate = stage / 'new-config.json'
+    candidate_installed = False
+    if candidate.exists() or candidate.is_symlink():
+        private_file(candidate, mask=0o077)
+        candidate_installed = CONFIG.read_bytes() == candidate.read_bytes()
+    if (stage / '.registered').exists() or candidate_installed:
+        # For an older transaction the installed candidate proves registration
+        # reached the local switch, even without the new confirmation marker.
+        config = json.loads(candidate.read_text())
+        candidate_ca = None
+        if config.get('ca_file') == str(CA_FILE):
+            candidate_ca = stage / 'new-ca.pem'
+            private_file(candidate_ca, mask=0o077)
+            if candidate_installed:
+                previous_ca = candidate_ca
+        install_connection(candidate, candidate_ca, previous_ca, gid)
+        return
+    # A legacy stage may predate the response. Recover the original TLS pair
+    # before replaying registration with the token supplied to this command.
+    if previous_ca is not None:
+        atomic_install(previous_ca, CA_FILE, 0o640, gid=gid)
+    else:
+        CA_FILE.unlink(missing_ok=True)
+    atomic_install(saved[str(CONFIG)], CONFIG, 0o640, gid=gid)
+
+
+def cleanup_stage(stage):
+    try:
+        shutil.rmtree(stage)
+    except OSError:
+        print('[HL-panel 节点] 临时文件清理未完成：' + str(stage), file=sys.stderr)
+
+
+def recover_interrupted_reinstall():
+    require(not any(
+        (stage/'.switching').exists() or (stage/'.verifying').exists()
+        for parent, pattern in ((ROOT, '.node-update-v*'), (LEGACY_STAGING, 'update-v*'))
+        for stage in parent.glob(pattern)), '存在未完成更新，请先恢复原更新事务')
+    pending = [stage for stage in ROOT.glob('.node-reinstall-*') if (stage/'.switching').exists()]
+    require(len(pending) <= 1, '存在多个未完成重装，请先核对原事务')
+    if not pending:
+        return
+    stage = pending[0]
+    require(not stage.is_symlink() and stage.stat().st_uid == 0 and not stage.stat().st_mode & 0o077,
+            '重装临时目录权限不安全')
+    print('[HL-panel 节点] 正在恢复上次中断的重装。', flush=True)
+    if not (stage/'.registering').exists() or (stage/'.registered').exists():
+        try:
+            restore_programs(stage, recover_connection=True)
+        except (OSError, ReinstallError):
+            raise ReinstallError('上次重装的程序或连接配置恢复失败；未完成事务：' + str(stage)) from None
+    (stage/'.switching').unlink()
+    cleanup_stage(stage)
 
 
 def reinstall(args):
     require(ROOT.is_dir() and not ROOT.is_symlink() and ROOT.stat().st_uid == 0 and
             not ROOT.stat().st_mode & 0o022, '节点程序目录不安全')
+    recover_interrupted_reinstall()
     stage = Path(tempfile.mkdtemp(prefix='.node-reinstall-', dir=ROOT))
     try:
         reinstall_staged(args, stage)
@@ -238,10 +294,7 @@ def reinstall(args):
         # Successful registration, rejected registration and recovered failures
         # leave no copied programs, archives or public rollback commands.
         if not (stage / '.switching').exists():
-            try:
-                shutil.rmtree(stage)
-            except OSError:
-                print('[HL-panel 节点] 临时文件清理未完成：' + str(stage), file=sys.stderr)
+            cleanup_stage(stage)
     print('[HL-panel 节点] 重装完成；身份与累计流量保留。')
 
 
@@ -286,6 +339,7 @@ def reinstall_staged(args, stage):
     # Keep the executable rollback and the control-plane configuration in one
     # integrity-checked manifest. Credentials/state remain intentionally out of
     # scope: the confirmed node identity and usage history must survive.
+    previous_ca = None
     for destination in (CONFIG, CA_FILE):
         if destination.exists():
             private_file(destination, owner=0, mask=0o027)
@@ -294,9 +348,10 @@ def reinstall_staged(args, stage):
                     '节点配置所有者或权限无效')
             name = 'file-' + str(len(files))
             shutil.copy2(destination, stage / name)
-            info = destination.stat()
             files.append({'source': name, 'destination': str(destination), 'sha256': digest(stage / name),
                           'mode': info.st_mode & 0o777, 'uid': info.st_uid, 'gid': info.st_gid})
+            if destination == CA_FILE:
+                previous_ca = stage / name
     manifest = {'credential_sha256': digest(STATE / 'credentials.json'), 'files': files}
     for item in files:
         item.setdefault('uid', 0)
@@ -313,45 +368,51 @@ def reinstall_staged(args, stage):
     candidate = stage / 'new-config.json'
     candidate.write_text(json.dumps(config) + '\n')
     candidate.chmod(0o600)
-    candidate_ca = stage / 'new-ca.pem'
+    candidate_ca = None
     if args.ca_file:
+        candidate_ca = stage / 'new-ca.pem'
         shutil.copyfile(args.ca_file, candidate_ca)
         candidate_ca.chmod(0o600)
 
-    def install_confirmed_connection():
-        if args.ca_file:
-            atomic_install(candidate_ca, CA_FILE, 0o640, gid=account.pw_gid)
-        atomic_install(candidate, CONFIG, 0o640, gid=account.pw_gid)
-
-    print('[HL-panel 节点] 正在确认本次设备组注册…', flush=True)
-    request_reenrollment(args.panel_url, context, credential, {'token': token, 'hostname': socket.gethostname(),
-        'dial_host': args.node_address, 'platform': 'linux', 'architecture': 'amd64', 'agent_version': args.version, 'capabilities': []})
-    token = ''
-    print('[HL-panel 节点] 注册已确认，保留节点身份和 Xray，正在更新节点程序…', flush=True)
-    (stage / '.switching').touch(mode=0o600)
+    switching = stage / '.switching'
+    (stage / '.registering').touch(mode=0o600)
+    switching.touch(mode=0o600)
     try:
+        print('[HL-panel 节点] 正在确认本次设备组注册…', flush=True)
+        request_reenrollment(args.panel_url, context, credential, {'token': token, 'hostname': socket.gethostname(),
+            'dial_host': args.node_address, 'platform': 'linux', 'architecture': 'amd64', 'agent_version': args.version, 'capabilities': []})
+    except ReinstallError:
+        switching.unlink()
+        raise
+    (stage / '.registered').touch(mode=0o600)
+    token = ''
+    programs_changed = maintenance_changed = False
+    try:
+        print('[HL-panel 节点] 注册已确认，保留节点身份和 Xray，正在更新节点程序…', flush=True)
         run(['systemctl', 'stop', SERVICE])
         require_usage_rollback_compatible(args.release / 'bin/edge-agent')
-        install_confirmed_connection()
+        install_connection(candidate, candidate_ca, previous_ca, account.pw_gid)
+        programs_changed = True
         for destination, source, mode in sources:
             atomic_install(args.release / source, destination, mode)
+        maintenance_changed = True
         run([sys.executable,str(args.release/'deploy/install-node-update.py'),str(args.release)])
         start_service()
         require(digest(STATE / 'credentials.json') == manifest['credential_sha256'], '重装意外改变节点身份')
     except Exception:
         try:
-            # Inspect before interrupting a candidate that has already written
-            # V3 samples. The second check in restore_programs closes the
-            # shutdown race without rewinding confirmed registration.
-            agent_backup = next(item for item in files if item['destination'] == str(ROOT / 'edge-agent'))
-            require_usage_rollback_compatible(stage / agent_backup['source'])
-            install_confirmed_connection()
-            restore_programs(stage)
+            if not programs_changed:
+                try:
+                    install_connection(candidate, candidate_ca, previous_ca, account.pw_gid)
+                finally:
+                    start_service()
+            else:
+                restore_programs(stage, maintenance_changed=maintenance_changed)
         except Exception:
             raise ReinstallError('设备组注册已确认，但程序自动恢复失败，请检查服务状态；未完成事务：' + str(stage)) from None
-        (stage / '.switching').unlink()
-        raise ReinstallError('新程序启动失败，已恢复旧程序；设备组仍采用本次已确认的注册，可重跑本次命令') from None
-    (stage / '.switching').unlink()
+        switching.unlink()
+        raise ReinstallError('新程序未完成切换，已恢复旧程序；设备组仍采用本次已确认的注册，可重跑本次命令') from None
+    switching.unlink()
 
 
 def main():
@@ -363,6 +424,7 @@ def main():
     parser.add_argument('--ca-file', default='')
     args = parser.parse_args()
     require(os.geteuid() == 0, '请使用 root 执行')
+    global MAINTENANCE_LOCK
     fd = os.open(ROOT / '.node-update.lock', os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, 'a') as lock:
         try:
@@ -370,7 +432,11 @@ def main():
         except BlockingIOError:
             raise ReinstallError('另一个节点更新或重装正在执行，请完成后再运行') from None
         require(all((args.release, args.panel_url, args.node_address, args.version)), '缺少重装参数')
-        reinstall(args)
+        MAINTENANCE_LOCK = lock.fileno()
+        try:
+            reinstall(args)
+        finally:
+            MAINTENANCE_LOCK = None
 
 
 if __name__ == '__main__':

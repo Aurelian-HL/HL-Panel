@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
 import subprocess
@@ -29,6 +30,7 @@ ASSET_NAMES = ('geoip.dat', 'geosite.dat')
 LEGACY_STAGING = Path('/var/backups/hl-panel-node')
 UPDATE_STATE = Path('/var/lib/hl-panel-node-update')
 UPDATER_BACKUPS = Path('/var/backups/hl-panel-node-updater')
+MIN_USAGE_ROLLBACK_GUARD = 5
 
 
 def bootstrap_usage_upgrade_runner(release, script, arguments):
@@ -66,7 +68,7 @@ def bootstrap_usage_upgrade_runner(release, script, arguments):
             target[name] = data
     tree = ast.parse(new['update-node.py'])
     if not any(isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'USAGE_ROLLBACK_GUARD' for t in node.targets)
-               and isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= 4 for node in tree.body):
+               and isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= MIN_USAGE_ROLLBACK_GUARD for node in tree.body):
         raise ValueError('candidate updater lacks usage guard')
     if old == new:
         return True
@@ -111,7 +113,8 @@ def require_usage_upgrade_runner(release=None, bootstrap=False):
         # Only the guarded parent's subprocess call can issue its own PID
         # marker. An inherited marker from an earlier process is not valid.
         marker = os.environ.get('HL_NODE_USAGE_ROLLBACK_GUARD', '').split(':')
-        live_guard = len(marker) == 2 and marker[0].isdigit() and int(marker[0]) >= 4 and marker[1] == str(os.getppid())
+        live_guard = (len(marker) == 2 and marker[0].isdigit() and
+                      int(marker[0]) >= MIN_USAGE_ROLLBACK_GUARD and marker[1] == str(os.getppid()))
         if not script.is_absolute():
             script = parent / 'cwd' / script
         try:
@@ -122,7 +125,7 @@ def require_usage_upgrade_runner(release=None, bootstrap=False):
             tree = ast.parse(raw)
             guarded = any(isinstance(node, ast.Assign) and
                           any(isinstance(target, ast.Name) and target.id == 'USAGE_ROLLBACK_GUARD' for target in node.targets) and
-                          isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= 4
+                          isinstance(node.value, ast.Constant) and type(node.value.value) is int and node.value.value >= MIN_USAGE_ROLLBACK_GUARD
                           for node in tree.body)
         except (OSError, SyntaxError, ValueError):
             guarded = False
@@ -291,17 +294,21 @@ def restore(backup):
                 raise ValueError('maintenance backup checksum mismatch')
     # Do not kill the worker performing this rollback. Its next activation
     # reads the restored files; the current interpreter completes the report.
-    if not manifest['active']:
-        command('systemctl', 'stop', 'hl-panel-node-update.socket')
-    if not manifest['enabled']:
-        command('systemctl', 'disable', 'hl-panel-node-update.socket')
-    # Old snapshots did not manage this socket. A failed pre-install repair
-    # may also have captured its absence without ever installing it.
-    if 'reservation_active' in manifest and (UNITS / 'hl-panel-port-reservation.socket').exists():
-        if not manifest['reservation_active']:
-            command('systemctl', 'stop', 'hl-panel-port-reservation.socket')
-        if not manifest['reservation_enabled']:
-            command('systemctl', 'disable', 'hl-panel-port-reservation.socket')
+    sockets = (('hl-panel-node-update.socket', ''), ('hl-panel-port-reservation.socket', 'reservation_'))
+    for name, prefix in sockets:
+        if prefix + 'active' not in manifest:  # Snapshots predating port reservation.
+            continue
+        unit = UNITS / name
+        # A rollback can run before the files were installed or after an
+        # earlier attempt removed them. A loaded socket can outlive its file.
+        if not manifest[prefix + 'active']:
+            state = command('systemctl', 'show', '-p', 'LoadState', '-p', 'ActiveState', name).stdout.splitlines()
+            missing_and_stopped = b'LoadState=not-found' in state and (
+                b'ActiveState=inactive' in state or b'ActiveState=failed' in state)
+            if not missing_and_stopped:
+                command('systemctl', 'stop', name)
+        if not manifest[prefix + 'enabled'] and unit.exists():
+            command('systemctl', 'disable', name)
     for name, dest, _ in files:
         if name not in manifest:
             continue
@@ -356,24 +363,41 @@ def preflight(release, install_missing=False, candidate_only=False):
     else:
         legacy_core_hooks()
         binary = installed_xray()
+    if not binary.is_file() or binary.stat().st_mode & 0o6000:
+        raise ValueError('Xray resource validation requires a regular executable without set-ID bits')
     planned = asset_plan(release, binary, candidate_only=candidate_only)
+    account = pwd.getpwnam('nobody' if candidate_only else 'hl-edge')
+    if account.pw_uid == 0 or account.pw_gid == 0:
+        raise ValueError('Xray resource validation requires an unprivileged account')
     # Exercise the parser with the exact mix of retained and repaired data.
     # This detects truncation/corruption instead of treating file existence as health.
     with tempfile.TemporaryDirectory(prefix='hl-node-resource-check-') as directory:
         staging = Path(directory)
+        os.chown(staging, 0, account.pw_gid)
+        staging.chmod(0o750)
+        if candidate_only:
+            # The verified release may be inside a root-only transaction.
+            staged_binary = staging / 'xray'
+            shutil.copyfile(binary, staged_binary)
+            staged_binary.chmod(0o755)
+            binary = staged_binary
         for name, source in planned.items():
-            shutil.copyfile(source, staging / name)
+            asset = staging / name
+            shutil.copyfile(source, asset)
+            asset.chmod(0o644)
         config = staging / 'check.json'
         config.write_text(json.dumps({'log': {'loglevel': 'none'},
             'outbounds': [{'tag': 'direct', 'protocol': 'freedom'}],
             'routing': {'rules': [
                 {'type': 'field', 'ip': ['geoip:private'], 'outboundTag': 'direct'},
                 {'type': 'field', 'domain': ['geosite:cn'], 'outboundTag': 'direct'}]}}))
+        config.chmod(0o644)
         try:
             subprocess.run([str(binary), 'run', '-test', '-config', str(config)],
                            check=True, capture_output=True, timeout=30,
-                           env=dict(os.environ, XRAY_LOCATION_ASSET=str(staging)))
-        except subprocess.CalledProcessError:
+                           user=account.pw_uid, group=account.pw_gid, extra_groups=[],
+                           cwd=staging, env={'PATH': os.defpath, 'XRAY_LOCATION_ASSET': str(staging)})
+        except (OSError, subprocess.SubprocessError):
             raise ValueError('Xray resource validation failed; existing data preserved, node service not stopped') from None
     helper = release / 'deploy/configure-node-traffic-control.py'
     safe(helper)

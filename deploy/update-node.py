@@ -13,7 +13,8 @@ import sys
 import tempfile
 import time
 
-from update import API, REPO, UpdateError, digest, extract_verified, private_regular, request, require, version_tuple
+from update import (API, REPO, UpdateError, digest, extract_verified, private_regular,
+                    request, require, verify_node_usage_compatibility, version_tuple)
 
 ROOT = Path('/opt/hl-panel')
 CONFIG = Path('/etc/hl-panel/edge-agent.json')
@@ -24,7 +25,7 @@ METRICS_CONTENT = '# Managed by HL-panel: allow interface metrics.\n[Service]\nR
 FILES = {'edge-agent':'bin/edge-agent', 'node-engines/gost':'bin/gost'}
 MAINTENANCE_UNITS = ('hl-panel-node-update.socket', 'hl-panel-node-update.service',
                      'hl-panel-port-reservation.socket', 'hl-panel-port-reservation@.service')
-USAGE_ROLLBACK_GUARD = 4
+USAGE_ROLLBACK_GUARD = 5
 
 
 def verify_maintenance_assets(release):
@@ -36,6 +37,7 @@ def verify_maintenance_assets(release):
 
 
 RESULT_FILE = None
+MAINTENANCE_LOCK = None
 LEGACY_STAGING = Path('/var/backups/hl-panel-node')
 UPDATE_STATE = Path('/var/lib/hl-panel-node-update')
 
@@ -148,6 +150,11 @@ def result(state, backup=None):
         with os.fdopen(fd,'w') as out:
             json.dump(data,out);out.flush();os.fsync(out.fileno())
         os.replace(name,RESULT_FILE)
+        fd = os.open(RESULT_FILE.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
 
 def configure_tcp_bbr(release):
@@ -187,6 +194,8 @@ def private_credentials():
 
 def run(args):
     options = {'capture_output': True}
+    if MAINTENANCE_LOCK is not None:
+        options['pass_fds'] = (MAINTENANCE_LOCK,)
     if len(args) > 1 and args[0] == sys.executable and Path(args[1]).name == 'install-node-update.py':
         options['env'] = dict(os.environ, HL_NODE_USAGE_ROLLBACK_GUARD=str(USAGE_ROLLBACK_GUARD) + ':' + str(os.getpid()))
     result = subprocess.run(args, **options)
@@ -231,9 +240,9 @@ def install_config(source):
 
 def start_service():
     # Enrollment retries and a failed candidate can exhaust systemd's burst.
-    # Clear that history only for this explicit, controlled start; automatic
-    # crash restarts still retain the unit's normal rate limit.
-    run(['systemctl', 'reset-failed', SERVICE])
+    # An inactive unit may have been unloaded and has no history to reset.
+    # The following start is still required and checked.
+    subprocess.run(['systemctl', 'reset-failed', SERVICE], capture_output=True)
     run(['systemctl', 'start', SERVICE])
 
 
@@ -256,7 +265,7 @@ def metrics_update(backup):
 
 def restore_metrics(backup):
     marker = backup/'host-metrics-added'
-    if not marker.exists():
+    if not (marker.exists() or marker.is_symlink()):
         return
     private_regular(marker)
     require(marker.read_text() == '20-host-metrics.conf\n', '节点指标备份标记无效')
@@ -268,85 +277,119 @@ def restore_metrics(backup):
     run(['systemctl', 'daemon-reload'])
 
 
-def require_usage_rollback_compatible(binary):
-    """Preserve journal, recovery witness and emergency escrow compatibility."""
-    path = STATE/'usage-journal.json'
-    require(not path.is_symlink(), '计量账本不能为链接；保留当前程序和回滚目录')
-    recovery = path.with_name(path.name + '.recovery')
-    escrow = path.with_name(path.name + '.stop-checkpoint')
-    require(not recovery.is_symlink() and not escrow.is_symlink(), '计量恢复文件不能为链接；保留当前程序和恢复证据')
-    has_recovery = recovery.exists() or escrow.exists()
-    if has_recovery:
-        try:
-            result = subprocess.run([str(binary), '--usage-recovery-version'], capture_output=True, timeout=10)
-            compatible = result.returncode == 0 and result.stdout.strip() == b'1'
-        except (OSError, subprocess.TimeoutExpired):
-            compatible = False
-        require(compatible, '存在计量恢复证据或停用封存，程序必须支持恢复格式 V1；保留当前程序、账本及恢复证据')
-    try:
-        with path.open('rb') as stream:
-            raw = stream.read(8 * 1024 * 1024 + 1)
-        require(len(raw) <= 8 * 1024 * 1024, '计量账本超出检查范围；保留当前程序和回滚目录')
-        journal = json.loads(raw)
-    except FileNotFoundError:
-        require(not has_recovery, '计量主文件缺失但恢复证据仍存在；先用当前兼容程序恢复，禁止重置账本')
-        for suffix in ('.segments', '.checkpoints'):
-            directory = path.with_name(path.name + suffix)
-            require(not directory.is_symlink() and (not directory.exists() or
-                    (directory.is_dir() and not any(directory.iterdir()))),
-                    '计量主文件缺失但分片仍存在；保留当前程序和回滚目录')
-        return
-    except (OSError, ValueError):
-        raise UpdateError('无法确认计量格式；保留当前程序和回滚目录') from None
-    version = journal.get('version') if isinstance(journal, dict) else None
-    require(type(version) is int and version in (1, 2, 3), '未知计量格式；保留当前程序和回滚目录')
-    if version < 3:
-        return
-    try:
-        result = subprocess.run([str(binary), '--usage-journal-version'], capture_output=True, timeout=10)
-        compatible = result.returncode == 0 and result.stdout.strip() == b'3'
-    except (OSError, subprocess.TimeoutExpired):
-        compatible = False
-    require(compatible, '当前计量含 V3 压缩检查点，旧程序不兼容；保留当前程序、账本及回滚目录，需使用支持 V3 的修复版恢复')
+def require_usage_rollback_compatible(binary, *, for_rollback=False, service_stopped=False):
+    verify_node_usage_compatibility(binary, STATE, current_agent=ROOT/'edge-agent' if for_rollback else None,
+                                    service_stopped=service_stopped)
 
 
-def rollback(backup):
+def rollback(backup, *, gateway_changed=True, maintenance_changed=True):
     private_credentials()
     transaction_path(backup)
     private_regular(backup/'manifest.json')
     manifest=json.loads((backup/'manifest.json').read_text())
     require(manifest['credential_sha256'] == digest(STATE/'credentials.json'), '当前节点身份不同；拒绝回滚')
     for name in FILES:
+        private_regular(backup/name)
         require(digest(backup/name) == manifest['files'][name], '备份文件摘要不符')
-    require_usage_rollback_compatible(backup/'edge-agent')
     runner = backup/'rollback-runner.py'
     if not runner.exists():
         runner = backup/'update-node.py'
     private_regular(runner)
-    run(['systemctl','stop',SERVICE])
+    private_regular(backup/'update.py')
+    legacy_gateway = backup/'legacy-gateway-rollback.py'
+    maintenance = backup/'maintenance-rollback.py'
+    config = backup/'edge-agent.json'
+    restore_gateway = gateway_changed and (legacy_gateway.exists() or legacy_gateway.is_symlink())
+    restore_maintenance = maintenance_changed and (maintenance.exists() or maintenance.is_symlink())
+    restore_config = config.exists() or config.is_symlink()
+    for path, needed in ((legacy_gateway, restore_gateway), (maintenance, restore_maintenance), (config, restore_config)):
+        if needed:
+            private_regular(path)
+    require_usage_rollback_compatible(backup/'edge-agent', for_rollback=True)
     try:
+        run(['systemctl','stop',SERVICE])
         # Shutdown may append a final V3 checkpoint after the first inspection.
-        require_usage_rollback_compatible(backup/'edge-agent')
+        require_usage_rollback_compatible(backup/'edge-agent', for_rollback=True, service_stopped=True)
+        if restore_maintenance:
+            run([sys.executable,str(maintenance),'--restore',str(backup/'maintenance')])
+        restore_metrics(backup)
+        if restore_config:
+            install_config(config)
+        install(runner,ROOT/'update-node.py')
+        install(backup/'update.py',ROOT/'update.py')
+        # Leave the journal-compatible Agent installed until its dependencies
+        # and the matching recovery runners are in place.
+        for name in FILES:
+            if name != 'edge-agent':
+                install(backup/name,ROOT/name)
+        install(backup/'edge-agent',ROOT/'edge-agent')
     except Exception:
-        start_service()  # Keep the still-installed journal-compatible program.
+        start_service()
         raise
-    if (backup/'legacy-gateway-rollback.py').is_file():
-        private_regular(backup/'legacy-gateway-rollback.py')
-        run([sys.executable, str(backup/'legacy-gateway-rollback.py'), '--restore', str(backup/'legacy-gateway')])
-    if (backup/'maintenance-rollback.py').is_file():
-        private_regular(backup/'maintenance-rollback.py')
-        run([sys.executable,str(backup/'maintenance-rollback.py'),'--restore',str(backup/'maintenance')])
-    restore_metrics(backup)
-    if (backup/'edge-agent.json').exists():
-        private_regular(backup/'edge-agent.json')
-        install_config(backup/'edge-agent.json')
-    for name in FILES:
-        install(backup/name,ROOT/name)
-    install(runner,ROOT/'update-node.py')
-    install(backup/'update.py',ROOT/'update.py')
     start_service()
     active()
+    # The legacy gateway is independent of Agent startup. Its failed
+    # restoration must remain retryable with the forwarding service running.
+    if restore_gateway:
+        run([sys.executable, str(legacy_gateway), '--restore', str(backup/'legacy-gateway')])
     print('[HL-panel 节点更新] 已恢复旧程序，身份、状态和流量账本保留。')
+
+
+def managed_transaction(backup):
+    if (backup/'.worker').exists() or (backup/'.verifying').exists():
+        return True
+    # Earlier updaters stored ownership only in the worker's task or receipt.
+    task_path = UPDATE_STATE/'task.json'
+    if not (task_path.exists() or task_path.is_symlink()):
+        return False
+    private_regular(task_path)
+    task = json.loads(task_path.read_text())
+    if task['state'] not in ('running', 'verifying', 'uncertain'):
+        return False
+    if task.get('backup_directory') == str(backup):
+        return True
+    task_id = task.get('id', '')
+    require(re.fullmatch(r'[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}', task_id), '节点维护任务标识无效')
+    report = UPDATE_STATE/task_id/'result.json'
+    if report.exists() or report.is_symlink():
+        private_regular(report)
+        return json.loads(report.read_text()).get('backup_directory') == str(backup)
+    return False
+
+
+def finish_rollback(backup):
+    rollback(backup)
+    result('rolled_back', backup)
+    (backup/'.switching').unlink(missing_ok=True)
+    (backup/'.verifying').unlink(missing_ok=True)
+    cleanup_finished(backup)
+
+
+def recover_interrupted_update():
+    if any((stage/'.switching').exists() for stage in ROOT.glob('.node-reinstall-*')):
+        raise UpdateError('存在未完成重装，请先重跑原安装命令')
+    pending = [
+        stage for parent, pattern in ((ROOT, '.node-update-v*'), (LEGACY_STAGING, 'update-v*'))
+        for stage in parent.glob(pattern)
+        if (stage/'.switching').exists() or (stage/'.verifying').exists()
+    ]
+    require(len(pending) <= 1, '存在多个未完成的节点更新，请先核对原事务')
+    if not pending:
+        return
+    backup = transaction_path(pending[0])
+    require(not RESULT_FILE and not managed_transaction(backup), '此节点有待验收或待恢复的面板更新，请先核对原任务')
+    print('[HL-panel 节点更新] 正在恢复上次中断的节点维护。', flush=True)
+    repair_only = (backup/'.repairing').exists() or (
+        not (backup/'manifest.json').exists() and not (backup/'rollback-runner.py').exists() and
+        (backup/'maintenance/manifest.json').is_file())
+    if repair_only:
+        runner = backup/'maintenance-rollback.py'
+        private_regular(runner)
+        run([sys.executable, str(runner), '--restore', str(backup/'maintenance')])
+        (backup/'.switching').unlink()
+        cleanup_finished(backup)
+    else:
+        finish_rollback(backup)
 
 
 def main():
@@ -364,41 +407,58 @@ def main():
         require(args.transaction is not None, '缺少临时目录')
         cleanup_legacy_task(args.cleanup_task, args.transaction)
         return
-    global RESULT_FILE
+    global RESULT_FILE, MAINTENANCE_LOCK
     RESULT_FILE = args.result_file
     if RESULT_FILE:
         require(RESULT_FILE.parent.parent == UPDATE_STATE and not RESULT_FILE.parent.is_symlink() and RESULT_FILE.parent.stat().st_uid == 0 and not RESULT_FILE.parent.stat().st_mode & 0o077, '更新结果路径不安全')
     require(not args.expected_sha256 or re.fullmatch(r'[a-f0-9]{64}', args.expected_sha256), '预期摘要无效')
-    result('failed')
-    require(os.geteuid()==0 and sys.platform=='linux', '请在 Linux 节点机使用 root 运行')
+    if not args.rollback:
+        result('failed')
     private_regular(CONFIG)
     private_credentials()
     require(ROOT.is_dir() and not ROOT.is_symlink() and ROOT.stat().st_uid==0 and not ROOT.stat().st_mode&0o022,'程序目录不安全')
     fd=os.open(ROOT/'.node-update.lock',os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW,0o600)
     with os.fdopen(fd,'a') as lock:
-        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        if args.rollback:
-            rollback(args.rollback)
-            cleanup_finished(args.rollback)
-            return
-        config=json.loads(CONFIG.read_text())
-        require(config.get('engine_mode')=='mixed' and config.get('data_dir')==str(STATE), '不支持非受管节点配置')
-        require(config.get('gost_binary_path')==str(ROOT/'node-engines/gost'), 'GOST 路径不是受管安装')
-        target=args.version
-        if target=='latest':
-            target=json.loads(request(API+'/releases/latest'))['tag_name']
-        version_tuple(target)
-        metadata=json.loads(request(API+'/releases/tags/'+target))
-        require(metadata.get('tag_name')==target and not metadata.get('draft') and not metadata.get('prerelease') and metadata.get('published_at'), '目标不是正式发布')
-        backup, legacy = create_transaction(target)
-        cleaned = False
         try:
-            update_programs(args, config, target, backup, legacy)
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise UpdateError('另一项节点维护仍在执行，请稍后重跑同一命令') from None
+        # A mutating helper may outlive a killed updater. It holds the same
+        # lock so the next maintenance command cannot race its file writes.
+        MAINTENANCE_LOCK = lock.fileno()
+        try:
+            if args.rollback:
+                transaction_path(args.rollback)
+                result('uncertain', args.rollback)
+                finish_rollback(args.rollback)
+            else:
+                recover_interrupted_update()
+                update(args)
         finally:
-            if not (backup/'.switching').exists() and not (backup/'.verifying').exists():
-                cleaned = cleanup_finished(backup)
-        if not RESULT_FILE and cleaned:
-            print('[HL-panel 节点更新] 临时文件已清理。')
+            MAINTENANCE_LOCK = None
+
+
+def update(args):
+    config=json.loads(CONFIG.read_text())
+    require(config.get('engine_mode')=='mixed' and config.get('data_dir')==str(STATE), '不支持非受管节点配置')
+    require(config.get('gost_binary_path')==str(ROOT/'node-engines/gost'), 'GOST 路径不是受管安装')
+    target=args.version
+    if target=='latest':
+        target=json.loads(request(API+'/releases/latest'))['tag_name']
+    version_tuple(target)
+    metadata=json.loads(request(API+'/releases/tags/'+target))
+    require(metadata.get('tag_name')==target and not metadata.get('draft') and not metadata.get('prerelease') and metadata.get('published_at'), '目标不是正式发布')
+    backup, legacy = create_transaction(target)
+    cleaned = False
+    try:
+        update_programs(args, config, target, backup, legacy)
+    finally:
+        if not (backup/'.switching').exists() and not (backup/'.verifying').exists():
+            cleaned = cleanup_finished(backup)
+        elif (backup/'.switching').exists():
+            print('[HL-panel 节点更新] 未完成事务保留于 ' + str(backup), file=sys.stderr)
+    if not RESULT_FILE and cleaned:
+        print('[HL-panel 节点更新] 临时文件已清理。')
 
 
 def update_programs(args, config, target, backup, legacy):
@@ -448,9 +508,11 @@ def update_programs(args, config, target, backup, legacy):
     run([sys.executable,str(maintenance),'--snapshot',str(backup/'maintenance')])
     # Prepare the fixed recovery runner completely before stopping anything.
     # Runtime identity, usage journals and LKG stay in their original locations.
-    for name in ('update-node.py','update.py'):
-        source=ROOT/name if (ROOT/name).is_file() else release/'deploy'/name
-        shutil.copy2(source,backup/name)
+    # The rollback runner imports its own version of the shared updater.
+    # The old installation may have had an older module or none at all.
+    rollback_module = backup/'update.py'
+    shutil.copyfile(Path(__file__).with_name('update.py'), rollback_module)
+    rollback_module.chmod(0o600)
     rollback_runner = backup / 'rollback-runner.py'
     shutil.copyfile(Path(__file__), rollback_runner)
     rollback_runner.chmod(0o700)
@@ -465,32 +527,45 @@ def update_programs(args, config, target, backup, legacy):
             '--cleanup-task', RESULT_FILE.parent.name, '--transaction', str(backup)],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             close_fds=True, start_new_session=True)
-    (backup/'.switching').touch(mode=0o600)
+    switching = backup/'.switching'
+    if RESULT_FILE:
+        (backup/'.worker').touch(mode=0o600)
     result('uncertain', backup)
+    switching.touch(mode=0o600)
     try:
         run(['systemctl','stop',SERVICE])
         # The running Agent may have written its first V3 checkpoint at shutdown.
         require_usage_rollback_compatible(release/'bin/edge-agent')
+    except Exception:
+        start_service()
+        active()
+        result('rolled_back', backup)
+        switching.unlink()
+        raise
+    maintenance_changed = gateway_changed = False
+    try:
         metrics_update(backup)
         for name,source in FILES.items():
             install(release/source,ROOT/name)
         for name in ('update-node.py','update.py'):
             install(release/'deploy'/name,ROOT/name)
+        maintenance_changed = True
         run([sys.executable,str(release/'deploy/install-node-update.py'),str(release)])
         install_config(backup/'new-edge-agent.json')
         start_service()
         active()
         require(digest(STATE/'credentials.json')==credential,'节点身份发生变化')
+        gateway_changed = True
         run([sys.executable, str(legacy_gateway), '--apply', str(backup/'legacy-gateway'), '--release', str(release)])
     except Exception:
-        rollback(backup)
+        rollback(backup, gateway_changed=gateway_changed, maintenance_changed=maintenance_changed)
         result('rolled_back', backup)
-        (backup/'.switching').unlink()
+        switching.unlink()
         raise
-    (backup/'.switching').unlink()
     if RESULT_FILE:
         (backup/'.verifying').touch(mode=0o600)
         result('verifying',backup)
+    switching.unlink()
     configure_tcp_bbr(release)
     print('[HL-panel 节点更新] 程序已更新；请回面板核对在线、版本和真实转发。')
 
@@ -500,6 +575,9 @@ def repair_dependencies(release, backup):
     runner = backup/'maintenance-rollback.py'
     shutil.copy2(maintenance, runner)
     run([sys.executable, str(runner), '--snapshot', str(backup/'maintenance')])
+    (backup/'.repairing').touch(mode=0o600)
+    switching = backup/'.switching'
+    switching.touch(mode=0o600)
     try:
         run([sys.executable, str(maintenance), str(release), '--repair-assets'])
         run([sys.executable, '-I', str(release/'deploy/configure-node-traffic-control.py'),
@@ -508,9 +586,10 @@ def repair_dependencies(release, backup):
         try:
             run([sys.executable, str(runner), '--restore', str(backup/'maintenance')])
         except Exception:
-            (backup/'.switching').touch(mode=0o600)
             raise UpdateError('依赖修复失败，受管文件恢复未完成；未请求重启转发。请检查服务状态；未完成事务：' + str(backup)) from None
+        switching.unlink()
         raise UpdateError('依赖修复失败，已恢复受管文件；未请求重启转发。') from None
+    switching.unlink()
     result('succeeded')
     print('[HL-panel 节点] 缺失依赖已补齐，已有资源保留；未替换或重启 Agent、Xray、GOST。')
     print('如新补了 TC 服务权限，它在下次主动更新/启动时生效；本次不会为了权限重启转发。')

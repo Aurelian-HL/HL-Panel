@@ -61,7 +61,7 @@ def validate():
 def prepare_lock():
     validate()
     # A newly created program directory must be traversable by hl-edge even
-    # when the root installer inherits a private umask. Keep existing modes.
+    # when the root installer inherits a private umask.
     previous_umask = os.umask(0o022)
     try:
         ROOT.mkdir(mode=0o755, exist_ok=True)
@@ -79,6 +79,15 @@ def reset_unenrolled():
     # Caller holds the same lock used by upgrades/re-enrollment for the whole
     # installation. Validate every target before stopping or deleting anything.
     paths = validate()
+    if os.name == 'posix':
+        descriptor = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            if stat.S_IMODE(os.fstat(descriptor).st_mode) == 0o700:
+                # A failed older install may have left this mode. Grant
+                # traversal without exposing directory listings.
+                os.fchmod(descriptor, 0o711)
+        finally:
+            os.close(descriptor)
     if not paths:
         return
     result = command('systemctl', 'show', '-p', 'LoadState', '--value', SERVICE, check=False)

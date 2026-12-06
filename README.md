@@ -1,3 +1,9 @@
+## v0.4.2 节点维护更新
+
+修复节点升级、重装中断与回退回执迟到的问题。Linux amd64 随包提供官方 Xray 26.7.28。
+
+详见 [v0.4.2 发行说明](https://github.com/Aurelian-HL/HL-Panel/releases/tag/v0.4.2)。
+
 ## v0.4 正式发行
 
 批量 SOCKS5 规则支持统一命名和按导入行编号。VLESS 连接窗口支持保存 PNG 二维码。Linux amd64 新装随包交付官方 Xray 26.7.28，日常维护沿用已装核心。

@@ -94,6 +94,11 @@ def transition(task, state, phase, backup=''):
         save(task)
 
 
+def open_maintenance_lock():
+    fd = os.open(ROOT/'.node-update.lock', os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW, 0o600)
+    return os.fdopen(fd, 'a')
+
+
 def cleanup_completed(task):
     if task.get('state') not in ('succeeded', 'rolled_back'):
         return
@@ -114,8 +119,7 @@ def cleanup_completed(task):
             raise ValueError('unsafe transaction')
         # A restarted worker may receive /verified while the surviving updater
         # still reads release assets. Never delete an in-use transaction.
-        fd = os.open(ROOT/'.node-update.lock', os.O_WRONLY|os.O_CREAT|os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'a') as lock:
+        with open_maintenance_lock() as lock:
             fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
             shutil.rmtree(path)
     task['backup_directory'] = ''  # Kept only as a legacy wire field.
@@ -130,6 +134,34 @@ def finish(task, state, phase, backup=''):
         # Cleanup cannot turn a proven successful upgrade into an uncertain one,
         # or make a malformed directory eligible for recursive deletion.
         print('Node update completed; temporary-file cleanup deferred.', file=sys.stderr)
+
+
+def reconcile_interrupted_task(task, *, report=None):
+    if report is None:
+        report = update_report(task)
+    backup = report.get('backup_directory', '')
+    known_backup = task.get('backup_directory', '')
+    rolling_back = task.get('phase') == 'rollback'
+    # The child can finish and remove its staging files before this process
+    # saves the outcome. Its rollback receipt is written after service recovery.
+    if report.get('state') == 'rolled_back' and backup and (not known_backup or backup == known_backup):
+        finish(task, 'rolled_back', 'rollback' if rolling_back else 'update_failed', backup)
+        return
+    phase = 'rollback' if rolling_back else 'interrupted'
+    if task.get('state') != 'uncertain' or task.get('phase') != phase or (backup and not known_backup):
+        transition(task, 'uncertain', phase, known_backup or backup)
+
+
+def refresh_interrupted_task(task):
+    if not task or task.get('state') != 'uncertain' or EXECUTING:
+        return
+    try:
+        with open_maintenance_lock() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+            report = update_report(task)
+    except BlockingIOError:
+        return
+    reconcile_interrupted_task(task, report=report)
 
 
 def retry_cleanup(task):
@@ -182,6 +214,16 @@ def run_update_program(arguments, log, timeout, env=None):
     return subprocess.CompletedProcess(arguments, code)
 
 
+def run_rollback(task, job, log):
+    backup = task['backup_directory']
+    restored = run_update_program([sys.executable, str(Path(backup) / 'rollback-runner.py'),
+        '--rollback', backup, '--result-file', str(job / 'result.json')], log, timeout=180)
+    if restored.returncode == 0:
+        finish(task, 'rolled_back', 'rollback')
+    else:
+        reconcile_interrupted_task(task)
+
+
 def execute(task):
     global EXECUTING
     # This thread and root service are independent of the edge-agent process.
@@ -219,16 +261,13 @@ def execute(task):
                 return
             transition(task, 'running', 'rollback', backup)
         with (job / 'private.log').open('ab') as log:
-            restored = run_update_program([sys.executable, str(Path(backup) / 'rollback-runner.py'),
-                '--rollback', backup], log, timeout=180)
-        finish(task, 'rolled_back' if restored.returncode == 0 else 'uncertain', 'rollback', backup)
+            run_rollback(task, job, log)
     except Exception:
         # A timeout can occur during switching. Never assume the old program won.
         # The child writes this reference before stopping the service. Preserve
         # it even when a timeout prevents the normal completion read, so the
         # explicit recovery path remains available without restarting the worker.
-        report = update_report(task)
-        transition(task, 'uncertain', 'interrupted', report.get('backup_directory', ''))
+        reconcile_interrupted_task(task)
     finally:
         with LOCK:
             EXECUTING = False
@@ -240,12 +279,11 @@ def recover(task):
         backup = task['backup_directory']
         if not BACKUP.fullmatch(backup):
             raise ValueError('missing backup')
-        with (STATE / task['id'] / 'private.log').open('ab') as log:
-            restored = run_update_program([sys.executable, str(Path(backup) / 'rollback-runner.py'),
-                '--rollback', backup], log, timeout=180)
-        finish(task, 'rolled_back' if restored.returncode == 0 else 'uncertain', 'rollback', backup)
+        job = STATE / task['id']
+        with (job / 'private.log').open('ab') as log:
+            run_rollback(task, job, log)
     except Exception:
-        transition(task, 'uncertain', 'interrupted')
+        reconcile_interrupted_task(task)
     finally:
         with LOCK:
             EXECUTING = False
@@ -291,6 +329,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with LOCK:
                 task = load()
                 retry_cleanup(task)
+                # Reuse status queries to observe a receipt that a surviving
+                # child committed after the worker started.
+                refresh_interrupted_task(task)
                 if self.command == 'GET' and self.path == '/status':
                     self.respond(200, {'capability': 'node-update-v1', 'task': task})
                 elif self.command == 'POST' and self.path == '/start' and valid_request(value):
@@ -328,8 +369,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     finish(task, 'succeeded', 'verified')
                     self.respond(200, {'task': task})
                 elif self.command == 'POST' and self.path == '/rollback' and uid == 0 and isinstance(value, dict) and set(value) == {'id'}:
+                    if task and task['id'] == value['id'] and task['state'] == 'rolled_back':
+                        self.respond(200, {'task': task})
+                        return
                     if EXECUTING or not task or task['id'] != value['id'] or task['state'] != 'uncertain' or not BACKUP.fullmatch(task.get('backup_directory', '')):
                         self.respond(409, {})
+                        return
+                    with open_maintenance_lock() as lock:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX|fcntl.LOCK_NB)
+                        except BlockingIOError:
+                            self.respond(409, {})
+                            return
+                        report = update_report(task)
+                    # Recheck after obtaining the lock. The surviving updater
+                    # may have finished between the two receipt reads.
+                    reconcile_interrupted_task(task, report=report)
+                    if task['state'] != 'uncertain':
+                        self.respond(200, {'task': task})
                         return
                     transition(task, 'uncertain', 'rollback')
                     EXECUTING = True
@@ -359,12 +416,7 @@ def main():
             except (OSError, ValueError):
                 print('Temporary-file cleanup deferred; check node update logs.', file=sys.stderr)
         if old and old['state'] in ACTIVE:
-            # Keep the child's durable backup reference if the worker died
-            # before its in-memory task reached the verification stage.
-            backup = update_report(old).get('backup_directory', '')
-            if backup:
-                old['backup_directory'] = backup
-            transition(old, 'uncertain', 'rollback' if old.get('phase') == 'rollback' else 'interrupted')
+            reconcile_interrupted_task(old)
     server = Server('/run/hl-panel-node-update.sock', Handler, bind_and_activate=False)
     server.socket.close()
     server.socket = socket.socket(fileno=3)

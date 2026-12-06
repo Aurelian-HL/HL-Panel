@@ -12,9 +12,11 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from datetime import datetime, timezone
 import urllib.parse
@@ -143,6 +145,123 @@ def private_regular(path):
     require(path.is_file() and not path.is_symlink(), '缺少受管配置：' + str(path))
     info = path.stat()
     require(info.st_uid == 0 and not (info.st_mode & 0o022), '配置必须归 root 所有且不能被其他用户修改')
+
+
+def node_agent_capability(binary, flag, expected):
+    try:
+        result = subprocess.run([str(binary), flag], capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return result.returncode == 0 and result.stdout.strip() == expected
+
+
+def read_node_usage_status(binary, path, account):
+    try:
+        output = subprocess.run([str(binary), '--usage-status', str(path)], check=True,
+                                capture_output=True, timeout=30, user=account.pw_uid,
+                                group=account.pw_gid, extra_groups=[], env={'PATH': os.defpath})
+        status = json.loads(output.stdout)
+        if not isinstance(status, dict):
+            raise ValueError('invalid usage status')
+        return status
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise UpdateError('无法验证计量账本；已保留当前程序和恢复证据') from None
+
+
+def sync_node_usage_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def retire_node_usage_replica(recovery, state):
+    # The updater may clean its executable transaction after rollback. Keep
+    # the old accounting evidence in a separate root-owned private directory.
+    archive_root = state.with_name(state.name + '-usage-rollback')
+    parent = state.parent
+    require(parent.stat().st_uid == 0 and not parent.stat().st_mode & 0o022 and
+            parent.resolve(strict=True) == parent, '计量回滚目录父路径不安全')
+    require(recovery.is_dir() and not recovery.is_symlink(), '计量恢复副本目录已改变')
+    archive_root.mkdir(mode=0o700, exist_ok=True)
+    require(archive_root.is_dir() and not archive_root.is_symlink() and
+            archive_root.stat().st_uid == 0 and not archive_root.stat().st_mode & 0o077, '计量回滚目录不安全')
+    archive = Path(tempfile.mkdtemp(prefix='replica-', dir=archive_root))
+    sync_node_usage_directory(parent)
+    sync_node_usage_directory(archive_root)
+    try:
+        recovery.rename(archive / 'recovery')
+    except OSError:
+        archive.rmdir()
+        raise UpdateError('无法归档计量恢复副本；当前账本和副本已保留') from None
+    sync_node_usage_directory(archive)
+    sync_node_usage_directory(state)
+    print('[HL-panel 节点] 已留存已验证的计量恢复副本：' + str(archive / 'recovery'), flush=True)
+
+
+def verify_node_usage_compatibility(binary, state, *, current_agent=None, service_stopped=False):
+    path = state / 'usage-journal.json'
+    recovery = path.with_name(path.name + '.recovery')
+    escrow = path.with_name(path.name + '.stop-checkpoint')
+    require(not path.is_symlink(), '计量账本不能为链接；保留当前程序和回滚目录')
+    require(not recovery.is_symlink() and not escrow.is_symlink(), '计量恢复文件不能为链接；保留当前程序和恢复证据')
+    has_recovery = recovery.exists() or escrow.exists()
+    try:
+        require(stat.S_ISREG(path.lstat().st_mode), '计量账本必须是普通文件')
+        with path.open('rb') as stream:
+            raw = stream.read(8 * 1024 * 1024 + 1)
+        require(len(raw) <= 8 * 1024 * 1024, '计量账本超出检查范围；保留当前程序和回滚目录')
+        journal = json.loads(raw)
+    except FileNotFoundError:
+        require(not has_recovery, '计量主文件缺失但恢复证据仍存在；先用当前兼容程序恢复，禁止重置账本')
+        for suffix in ('.segments', '.checkpoints'):
+            directory = path.with_name(path.name + suffix)
+            require(not directory.is_symlink() and (not directory.exists() or
+                    (directory.is_dir() and not any(directory.iterdir()))),
+                    '计量主文件缺失但分片仍存在；保留当前程序和回滚目录')
+        return
+    except (OSError, ValueError):
+        raise UpdateError('无法确认计量格式；保留当前程序和回滚目录') from None
+    version = journal.get('version') if isinstance(journal, dict) else None
+    require(type(version) is int and version in (1, 2, 3), '未知计量格式；保留当前程序和回滚目录')
+    if version == 3:
+        require(node_agent_capability(binary, '--usage-journal-version', b'3'),
+                '当前计量含 V3 压缩检查点，旧程序不兼容；保留当前程序、账本及回滚目录')
+    if not has_recovery or node_agent_capability(binary, '--usage-recovery-version', b'1'):
+        return
+    require(current_agent is not None and recovery.is_dir() and not escrow.exists(),
+            '存在计量恢复证据或停用封存，目标程序需支持恢复格式 V1；保留当前程序、账本及恢复证据')
+
+    if not service_stopped:
+        return  # The live writer can update either copy until shutdown.
+
+    import pwd
+    private_regular(current_agent)
+    private_regular(binary)
+    account = pwd.getpwnam('hl-edge')
+    require(account.pw_uid != 0 and account.pw_gid != 0, '计量检查需要专用服务账号')
+    status = read_node_usage_status(current_agent, path, account)
+    require(status.get('journal_version') == version and status.get('recovery_version') == 1 and
+            status.get('recovery_state') == 'healthy' and
+            not status.get('stop_checkpoint'), '计量恢复副本未验证为健康；已保留恢复证据')
+
+    # The rollback binary is under a root-only transaction. Run its reader
+    # from a temporary location the service UID can traverse.
+    with tempfile.TemporaryDirectory(prefix='hl-old-usage-reader-') as directory:
+        staging = Path(directory)
+        os.chown(staging, 0, account.pw_gid)
+        staging.chmod(0o750)
+        reader = staging / 'edge-agent'
+        shutil.copyfile(binary, reader)
+        os.chown(reader, 0, account.pw_gid)
+        reader.chmod(0o750)
+        previous = read_node_usage_status(reader, path, account)
+    fields = ('journal_version', 'boot_id_sha256', 'last_collected_at', 'next_sequence',
+              'pending_reports', 'checkpoint_samples', 'checkpoint_bytes')
+    require(all(field in status and previous.get(field) == status[field] for field in fields),
+            '旧程序读取的计量游标或报告数不一致；已保留当前程序和恢复证据')
+    retire_node_usage_replica(recovery, state)
 
 
 def configuration():

@@ -252,7 +252,7 @@ for line in (target/'SHA256SUMS').read_text().splitlines():
     require((target/name).is_file() and digest(target/name) == expected, '文件摘要校验失败')
     verified.add(name)
 require({str(p.relative_to(target)) for p in target.rglob('*') if p.is_file()} == verified | {'SHA256SUMS'}, '存在未校验文件')
-for name in ('bin/edge-agent', 'bin/xray', 'bin/gost', 'deploy/edge-agent/install.sh', 'deploy/edge-agent/enroll.sh', 'deploy/reset-unenrolled-node.py', 'deploy/install-node-update.py', 'deploy/reinstall-node.py', 'deploy/update-node.py', 'deploy/configure-node-bbr2.py', 'deploy/configure-node-bbr.py', 'deploy/configure-node-traffic-control.py', 'deploy/systemd/hl-panel-edge-agent.service'):
+for name in ('bin/edge-agent', 'bin/xray', 'bin/gost', 'deploy/edge-agent/install.sh', 'deploy/edge-agent/enroll.sh', 'deploy/reset-unenrolled-node.py', 'deploy/install-node-update.py', 'deploy/reinstall-node.py', 'deploy/update-node.py', 'deploy/update.py', 'deploy/configure-node-bbr2.py', 'deploy/configure-node-bbr.py', 'deploy/configure-node-traffic-control.py', 'deploy/systemd/hl-panel-edge-agent.service'):
     require(name in verified, '缺少节点安装文件：' + name)
 (target/'bin/edge-agent').chmod(0o755)
 PY
@@ -277,7 +277,6 @@ if [[ -e /var/lib/hl-panel-edge/credentials.json ]]; then
 fi
 # Check the exact bundled executables before creating an installation.
 python3 "$release/deploy/install-node-update.py" "$release" --preflight --candidate-only
-"$release/bin/xray" version >/dev/null
 "$release/bin/gost" -V >/dev/null
 python3 "$release/deploy/reset-unenrolled-node.py" --prepare-lock
 exec {node_install_lock}<> /opt/hl-panel/.node-update.lock
