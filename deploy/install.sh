@@ -4,8 +4,11 @@ set +x
 
 REPOSITORY="${HL_PANEL_REPOSITORY:-Aurelian-HL/HL-Panel}"
 VERSION="latest"
+ARCHIVE_FILE=""
 DOMAIN="hl-panel.invalid"
 DOMAIN_EXPLICIT=false
+HOSTED_DOMAIN=""
+HOSTED_DOMAIN_EXPLICIT=false
 ADMIN_USERNAME="admin"
 ADMIN_USERNAME_EXPLICIT=false
 ADMIN_DEFAULT_PASSWORD=false
@@ -13,6 +16,9 @@ PASSWORD_STDIN=false
 MIGRATION_RECEIVER=""
 EMAIL=""
 PUBLIC_IP=""
+DNS_LISTEN_IP=""
+DNS_CONFIG_DIR="/etc/hl-panel-dns"
+DNS_STATE_DIR="/var/lib/hl-panel-dns"
 API_PORT="8080"
 IP_HTTPS_PORT="8443"
 LICENSE_ISSUER_URL=""
@@ -32,6 +38,13 @@ WORK_DIR=""
 
 log() { printf '[HL-panel] %s\n' "$*"; }
 fail() { printf '[HL-panel] 错误：%s\n' "$*" >&2; exit 1; }
+
+prepare_local_archive() {
+  [[ -f "$ARCHIVE_FILE" && ! -L "$ARCHIVE_FILE" ]] || fail "本地安装包必须是普通文件"
+  [[ -f "$ARCHIVE_FILE.sha256" && ! -L "$ARCHIVE_FILE.sha256" ]] || fail "本地安装包缺少普通 SHA256 文件"
+  cp -- "$ARCHIVE_FILE" "$ARCHIVE"
+  cp -- "$ARCHIVE_FILE.sha256" "$ARCHIVE.sha256"
+}
 
 check_nginx_capabilities() {
   local probe_dir module_include=""
@@ -147,19 +160,49 @@ print("\n".join(sorted({answer[4][0] for answer in answers})))
 PY
 }
 
+read_install_domains() {
+  if [[ "$DOMAIN_EXPLICIT" != true ]]; then
+    read -r -p "设置面板访问域名 [登录与授权，必填]：" DOMAIN_INPUT </dev/tty
+    DOMAIN="$DOMAIN_INPUT"
+    unset DOMAIN_INPUT
+  fi
+  [[ "$DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || fail "面板访问域名格式无效"
+  if [[ "$PASSWORD_STDIN" != true && "$HOSTED_DOMAIN_EXPLICIT" != true ]]; then
+    read -r -p "准备交给面板托管的根域 [可选，如 example.com；回车后在网页填写]：" HOSTED_DOMAIN </dev/tty
+  fi
+  if [[ -n "$HOSTED_DOMAIN" ]]; then
+    ((${#HOSTED_DOMAIN} <= 253)) && [[ "$HOSTED_DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || fail "托管根域格式无效"
+    HOSTED_DOMAIN="${HOSTED_DOMAIN,,}"
+  fi
+}
+
+show_domain_setup() {
+  log "面板访问域名（登录与授权）：$DOMAIN"
+  log "请在当前解析商添加 A 记录：完整记录名 $DOMAIN，记录值 $PUBLIC_IP；放行公网 TCP 80、443"
+  if [[ -n "$HOSTED_DOMAIN" ]]; then
+    log "准备托管的根域：$HOSTED_DOMAIN；安装后在网页向导确认并保存"
+  else
+    log "托管根域可在首次进入网页时填写"
+  fi
+  log "整域接入时，网页会列出本机真实 NS 和接入检查；检查通过后在域名注册商完成一次 NS 设置"
+}
+
 usage() {
   cat <<'EOF'
 用法：install.sh [--repo OWNER/REPOSITORY] [--version TAG|latest]
-                 [--domain DOMAIN] [--public-ip IPv4] [--api-port PORT]
+                 [--domain DOMAIN] [--hosted-domain ROOT_DOMAIN] [--public-ip IPv4] [--api-port PORT]
                  [--ip-https-port PORT]
                  [--admin-username NAME] [--email EMAIL] [--password-stdin]
                  [--license-tier free|licensed] [--license-code-file /root/hl-license-code]
 
 选项：
   --repo              GitHub 仓库；默认 Aurelian-HL/HL-Panel
+  --archive-file      使用本地构建包，需同时提供同名 .sha256 文件
   --version           发布标签；默认 latest
-  --domain            授权的面板管理域名；必填，未指定时在终端询问
+  --domain            面板访问域名，用于登录与授权；必填，未指定时在终端询问
+  --hosted-domain     待托管根域，可选；首次网页向导预填，确认后接管
   --public-ip         指定本机公网 IPv4；自动检测失败时必须提供
+  --dns-listen-ip     DNS 本机监听 IPv4，可选；默认选择公网 IP 或 NAT 对应网卡
   --api-port          API 本机监听端口；默认 8080，已有服务占用时可指定 8081
   --ip-https-port     IP HTTPS 独立监听端口；默认 8443，不得使用 80、443 或 API 端口
   --admin-username    首次管理员账号；默认 admin
@@ -174,6 +217,8 @@ usage() {
 正式授权使用 HT 授权码并验证 DNS TXT；授权信任由发行包固定。
 安装只创建 HL-panel 独立实例，不导入或删除其他面板数据。
 安装会询问管理员账号、密码；回车采用 admin / 123456。
+交互安装可填写待托管根域，回车留待网页填写；--password-stdin 不增加交互询问。
+面板访问域先添加指向本机的 A 记录；整域托管的首次 NS 设置由网页向导核验后完成。
 使用默认密码时首次登录必须在个人中心修改；自定义密码至少 8 个字符。
 EOF
 }
@@ -182,8 +227,11 @@ while (($#)); do
   case "$1" in
     --repo) (($# >= 2)) || fail "--repo 缺少参数"; REPOSITORY="$2"; shift 2 ;;
     --version) (($# >= 2)) || fail "--version 缺少参数"; VERSION="$2"; shift 2 ;;
+    --archive-file) (($# >= 2)) || fail "--archive-file 缺少参数"; ARCHIVE_FILE="$2"; shift 2 ;;
     --domain) (($# >= 2)) || fail "--domain 缺少参数"; DOMAIN="$2"; DOMAIN_EXPLICIT=true; shift 2 ;;
+    --hosted-domain) (($# >= 2)) || fail "--hosted-domain 缺少参数"; HOSTED_DOMAIN="$2"; HOSTED_DOMAIN_EXPLICIT=true; shift 2 ;;
     --public-ip) (($# >= 2)) || fail "--public-ip 缺少参数"; PUBLIC_IP="$2"; shift 2 ;;
+    --dns-listen-ip) (($# >= 2)) || fail "--dns-listen-ip 缺少参数"; DNS_LISTEN_IP="$2"; shift 2 ;;
     --api-port) (($# >= 2)) || fail "--api-port 缺少参数"; API_PORT="$2"; shift 2 ;;
     --ip-https-port) (($# >= 2)) || fail "--ip-https-port 缺少参数"; IP_HTTPS_PORT="$2"; shift 2 ;;
     --admin-username) (($# >= 2)) || fail "--admin-username 缺少参数"; ADMIN_USERNAME="$2"; ADMIN_USERNAME_EXPLICIT=true; shift 2 ;;
@@ -209,6 +257,7 @@ API_PORT="$(normalize_port --api-port "$API_PORT")"
 IP_HTTPS_PORT="$(normalize_port --ip-https-port "$IP_HTTPS_PORT")"
 ((IP_HTTPS_PORT != 80 && IP_HTTPS_PORT != 443)) || fail "--ip-https-port 不得使用 80 或 443；请使用独立端口（默认 8443）"
 ((IP_HTTPS_PORT != API_PORT)) || fail "--ip-https-port 不得与 --api-port 相同"
+((IP_HTTPS_PORT != 53)) || fail "--ip-https-port 不得占用权威 DNS 的 TCP 53 端口"
 check_tcp_port_available() {
   local port="$1" option="$2" example="$3" port_hex occupied
   local socket_files=(/proc/net/tcp)
@@ -235,6 +284,9 @@ flock -n "$INSTALL_LOCK_FD" || fail "检测到另一份 HL-panel 安装正在运
 [[ "$REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "GitHub 仓库格式应为 OWNER/REPOSITORY"
 [[ "$VERSION" == "latest" || "$VERSION" =~ ^[A-Za-z0-9._-]+$ ]] || fail "版本标签格式无效"
 [[ "$DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || fail "域名格式无效"
+if [[ "$HOSTED_DOMAIN_EXPLICIT" == true ]]; then
+  [[ -n "$HOSTED_DOMAIN" && ${#HOSTED_DOMAIN} -le 253 && "$HOSTED_DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || fail "托管根域格式无效"
+fi
 [[ "$ADMIN_USERNAME" =~ ^[A-Za-z0-9._@-]{1,128}$ ]] || fail "管理员账号仅支持字母、数字、点、下划线、@ 和连字符"
 [[ -z "$EMAIL" || "$EMAIL" =~ ^[^[:space:]@]+@[^[:space:]@]+\.[^[:space:]@]+$ ]] || fail "邮箱格式无效"
 valid_public_ipv4() {
@@ -266,6 +318,8 @@ fi
 ARCH="$(uname -m)"
 [[ "$ARCH" == "x86_64" ]] || fail "当前版本只提供 Linux amd64，检测到 $ARCH"
 id hlpanel >/dev/null 2>&1 && fail "系统账号 hlpanel 已存在；安装器不会接管它"
+id hl-dns >/dev/null 2>&1 && fail "系统账号 hl-dns 已存在；请保留其现有 DNS 服务并检查安装目标"
+if getent group hl-dns >/dev/null 2>&1; then fail "系统组 hl-dns 已存在；请检查现有 DNS 安装"; fi
 
 if [[ "$PASSWORD_STDIN" == true ]]; then
   [[ "$DOMAIN_EXPLICIT" == true && "$ADMIN_USERNAME_EXPLICIT" == true ]] || fail "--password-stdin 需要明确指定 --domain 和 --admin-username"
@@ -277,6 +331,9 @@ fi
 [[ ! -e "$INSTALL_ROOT" && ! -L "$INSTALL_ROOT" ]] || fail "$INSTALL_ROOT 已存在；为保护现有数据，安装器不会覆盖它"
 [[ ! -e "$CONFIG_DIR" && ! -L "$CONFIG_DIR" ]] || fail "$CONFIG_DIR 已存在；为保护现有配置，安装器不会覆盖它"
 [[ ! -e "$STATE_DIR" && ! -L "$STATE_DIR" ]] || fail "$STATE_DIR 已存在；为保护现有数据，安装器不会覆盖它"
+for existing_path in "$DNS_CONFIG_DIR" "$DNS_STATE_DIR" /etc/systemd/system/hl-panel-dns-authority.service; do
+  [[ ! -e "$existing_path" && ! -L "$existing_path" ]] || fail "已有 DNS 安装路径 $existing_path，请检查安装目标"
+done
 [[ ! -e "$ACME_WEBROOT" && ! -L "$ACME_WEBROOT" ]] || fail "$ACME_WEBROOT 已存在；为保护现有文件，安装器不会覆盖它"
 [[ ! -e "$NGINX_AVAILABLE" && ! -L "$NGINX_AVAILABLE" && ! -e "$NGINX_ENABLED" && ! -L "$NGINX_ENABLED" ]] || fail "检测到已有 HL-panel Nginx 配置，未做任何覆盖"
 [[ ! -e /etc/systemd/system/hl-panel-control-api.service && ! -L /etc/systemd/system/hl-panel-control-api.service ]] || fail "检测到已有 HL-panel 服务，未做任何覆盖"
@@ -468,12 +525,7 @@ find_nginx_name_conflicts() {
   done <<< "$1"
 }
 
-if [[ "$DOMAIN_EXPLICIT" != true ]]; then
-  read -r -p "设置面板管理域名 [必填，免费版将自动验证域名]：" DOMAIN_INPUT </dev/tty
-  DOMAIN="$DOMAIN_INPUT"
-  unset DOMAIN_INPUT
-fi
-[[ "$DOMAIN" =~ ^([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$ ]] || fail "域名格式无效"
+read_install_domains
 if [[ "$ADMIN_USERNAME_EXPLICIT" != true ]]; then
   read -r -p "设置 HL-panel 管理员账号 [admin]：" ADMIN_USERNAME_INPUT </dev/tty
   ADMIN_USERNAME="${ADMIN_USERNAME_INPUT:-admin}"
@@ -512,6 +564,10 @@ DB_CREATE_STARTED=false
 DB_CREATED=false
 SYSTEMD_UNIT_CREATED=false
 UPDATE_UNITS_CREATED=false
+DNS_UNIT_CREATED=false
+DNS_USER_CREATED=false
+DNS_CONFIG_CREATED=false
+DNS_STATE_CREATED=false
 NGINX_RELOAD_ATTEMPTED=false
 DB_OWNERSHIP_TOKEN=""
 cleanup() {
@@ -520,6 +576,10 @@ cleanup() {
   set +e
   if [[ "$ROLLBACK_REQUIRED" == true ]]; then
     log "安装未完成，正在撤销本次新建的 HL-panel 资源"
+    if [[ "${DNS_UNIT_CREATED:-false}" == true ]]; then
+      systemctl disable --now hl-panel-dns-authority.service >/dev/null 2>&1 || true
+      systemctl stop hl-panel-dns-authority.service >/dev/null 2>&1 || true
+    fi
     if [[ "$SYSTEMD_UNIT_CREATED" == true ]]; then
       systemctl disable --now hl-panel-control-api.service >/dev/null 2>&1 || true
       systemctl stop hl-panel-control-api.service >/dev/null 2>&1 || true
@@ -558,9 +618,15 @@ cleanup() {
     if [[ "$STATE_DIR_CREATED" == true ]]; then rm -rf -- "$STATE_DIR"; fi
     if [[ "$ACME_WEBROOT_CREATED" == true ]]; then rm -rf -- "$ACME_WEBROOT"; fi
     if [[ "$INSTALL_ROOT_CREATED" == true ]]; then rm -rf -- "$INSTALL_ROOT"; fi
+    if [[ "${DNS_CONFIG_CREATED:-false}" == true ]]; then rm -rf -- "$DNS_CONFIG_DIR"; fi
+    if [[ "${DNS_STATE_CREATED:-false}" == true ]]; then rm -rf -- "$DNS_STATE_DIR"; fi
     if [[ "$USER_CREATED" == true ]]; then
       if declare -F license_state_permissions >/dev/null && [[ -d "$LICENSE_STATE_DIR" && ! -L "$LICENSE_STATE_DIR" ]]; then license_state_permissions "$LICENSE_STATE_DIR" root; fi
       userdel hlpanel >/dev/null 2>&1 || true
+    fi
+    if [[ "${DNS_USER_CREATED:-false}" == true ]]; then
+      userdel hl-dns >/dev/null 2>&1 || true
+      groupdel hl-dns >/dev/null 2>&1 || true
     fi
   fi
   if [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; then
@@ -596,6 +662,7 @@ if [[ -z "$PUBLIC_IP" ]]; then
   PUBLIC_IP="$(curl --ipv4 --fail --silent --show-error --max-time 8 https://api.ipify.org 2>/dev/null || true)"
   valid_public_ipv4 "$PUBLIC_IP" || fail "无法确认本机公网 IPv4；请重新运行并传入 --public-ip 公网IPv4"
 fi
+show_domain_setup
 
 [[ "$DOMAIN" != "hl-panel.invalid" ]] || fail "授权安装必须提供管理域名，不能仅使用 IP"
 LICENSE_DOMAIN="$DOMAIN"
@@ -608,15 +675,19 @@ if [[ -x /usr/sbin/nginx ]]; then
   fi
 fi
 
-log "下载 GitHub release 并校验压缩包"
-if [[ "$VERSION" == "latest" ]]; then
-  RELEASE_BASE="https://github.com/$REPOSITORY/releases/latest/download"
-else
-  RELEASE_BASE="https://github.com/$REPOSITORY/releases/download/$VERSION"
-fi
+log "准备安装包并校验摘要"
 ARCHIVE="$WORK_DIR/hl-panel-linux-amd64.tar.gz"
-curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 300 --max-filesize 268435456 "$RELEASE_BASE/hl-panel-linux-amd64.tar.gz" -o "$ARCHIVE"
-curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 60 --max-filesize 4096 "$RELEASE_BASE/hl-panel-linux-amd64.tar.gz.sha256" -o "$ARCHIVE.sha256"
+if [[ -n "$ARCHIVE_FILE" ]]; then
+  prepare_local_archive
+else
+  if [[ "$VERSION" == "latest" ]]; then
+    RELEASE_BASE="https://github.com/$REPOSITORY/releases/latest/download"
+  else
+    RELEASE_BASE="https://github.com/$REPOSITORY/releases/download/$VERSION"
+  fi
+  curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 300 --max-filesize 268435456 "$RELEASE_BASE/hl-panel-linux-amd64.tar.gz" -o "$ARCHIVE"
+  curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --retry 3 --connect-timeout 15 --max-time 60 --max-filesize 4096 "$RELEASE_BASE/hl-panel-linux-amd64.tar.gz.sha256" -o "$ARCHIVE.sha256"
+fi
 EXPECTED_SHA="$(awk 'NR == 1 {print $1}' "$ARCHIVE.sha256")"
 [[ "$EXPECTED_SHA" =~ ^[a-fA-F0-9]{64}$ ]] || fail "release SHA256 文件格式无效"
 ACTUAL_SHA="$(sha256sum "$ARCHIVE" | awk '{print $1}')"
@@ -675,6 +746,9 @@ grep -Fq '__HL_PANEL_IP_HTTPS_PORT__' "$RELEASE_DIR/deploy/nginx/hl-panel.conf.t
 
 [[ -f "$RELEASE_DIR/deploy/activate-panel-license.sh" ]] || fail "所选发行包缺少授权安装组件"
 source "$RELEASE_DIR/deploy/activate-panel-license.sh"
+[[ -x "$RELEASE_DIR/bin/dns-authority" ]] || fail "所选发行包缺少 DNS 程序，请使用包含自动 DNS 安装的同标签新版"
+[[ -f "$RELEASE_DIR/deploy/check-panel-dns.py" && -f "$RELEASE_DIR/deploy/systemd/hl-panel-dns-authority.service" ]] || fail "所选发行包缺少 DNS 安装组件"
+DNS_LISTEN_IP="$(python3 "$RELEASE_DIR/deploy/check-panel-dns.py" select-address --public-ip "$PUBLIC_IP" --listen-ip "$DNS_LISTEN_IP")" || fail "DNS TCP/UDP 53 预检未通过，请核对上方端口或网卡信息"
 if [[ -z "$LICENSE_TIER" ]]; then
   if [[ -n "$LICENSE_CODE_FILE" ]]; then LICENSE_TIER=licensed; else LICENSE_TIER=free; fi
 fi
@@ -683,6 +757,25 @@ activate_panel_license "$RELEASE_DIR/bin/control-api" "$DOMAIN" "$LICENSE_STATE_
 log "创建 HL-panel 独立目录和服务账号"
 useradd --system --home-dir "$STATE_DIR" --no-create-home --shell /usr/sbin/nologin hlpanel
 USER_CREATED=true
+useradd --system --user-group --home-dir "$DNS_STATE_DIR" --no-create-home --shell /usr/sbin/nologin hl-dns
+DNS_USER_CREATED=true
+usermod -a -G hl-dns hlpanel
+mkdir "$DNS_CONFIG_DIR"
+DNS_CONFIG_CREATED=true
+chown root:hl-dns "$DNS_CONFIG_DIR"
+chmod 0750 "$DNS_CONFIG_DIR"
+mkdir "$DNS_STATE_DIR"
+DNS_STATE_CREATED=true
+chown hl-dns:hl-dns "$DNS_STATE_DIR"
+chmod 0700 "$DNS_STATE_DIR"
+openssl rand -hex 32 > "$WORK_DIR/dns-replica.token"
+install_new_file "$WORK_DIR/dns-replica.token" "$DNS_CONFIG_DIR/replica.token" root hl-dns 0640
+cat > "$WORK_DIR/dns-authority.env" <<EOF
+HL_DNS_PANEL_URL=http://127.0.0.1:$API_PORT
+HL_DNS_LISTEN=$DNS_LISTEN_IP:53
+HL_DNS_NAMESERVER=${DOMAIN,,}
+EOF
+install_new_file "$WORK_DIR/dns-authority.env" "$DNS_CONFIG_DIR/dns-authority.env" root hl-dns 0640
 license_state_permissions "$LICENSE_STATE_DIR" hlpanel
 mkdir "$INSTALL_ROOT"
 INSTALL_ROOT_CREATED=true
@@ -742,6 +835,8 @@ CONTROL_DATABASE_URL_FILE=$CONFIG_DIR/database-url
 CONTROL_BOOTSTRAP_ADMIN_USERNAME=$ADMIN_USERNAME
 CONTROL_BOOTSTRAP_ADMIN_PASSWORD_HASH="$ADMIN_HASH"
 CONTROL_CUSTOMER_PASSWORD_FINGERPRINT_KEY_FILE=$CONFIG_DIR/customer-password-fingerprint-key
+CONTROL_INSTALLED_DNS_NAMESERVER=${DOMAIN,,}
+CONTROL_INSTALLED_DNS_TOKEN_FILE=$DNS_CONFIG_DIR/replica.token
 EOF
 cat >> "$WORK_DIR/control-api.env" <<EOF
 CONTROL_LICENSE_V2=true
@@ -799,6 +894,10 @@ if ! ln -s "$NGINX_AVAILABLE" "$NGINX_ENABLED"; then fail "Nginx 启用路径在
 OWNED_SYMLINKS["$NGINX_ENABLED"]="$NGINX_AVAILABLE"
 install_new_file "$FINAL_RELEASE/deploy/systemd/hl-panel-control-api.service" /etc/systemd/system/hl-panel-control-api.service root root 0644
 SYSTEMD_UNIT_CREATED=true
+install_new_file "$FINAL_RELEASE/deploy/systemd/hl-panel-dns-authority.service" /etc/systemd/system/hl-panel-dns-authority.service root root 0644
+DNS_UNIT_CREATED=true
+ln -s "$INSTALL_ROOT/current/bin/dns-authority" "$INSTALL_ROOT/dns-authority"
+OWNED_SYMLINKS["$INSTALL_ROOT/dns-authority"]="$INSTALL_ROOT/current/bin/dns-authority"
 for update_unit in hl-panel-update.socket hl-panel-update.service; do
   install_new_file "$FINAL_RELEASE/deploy/systemd/$update_unit" "/etc/systemd/system/$update_unit" root root 0644
   UPDATE_UNITS_CREATED=true
@@ -841,6 +940,12 @@ for attempt in {1..20}; do
   sleep 1
 done
 
+log "启动自建权威 DNS，并核验当前程序、同步快照和 TCP/UDP 53 查询"
+systemctl enable --now hl-panel-dns-authority.service
+python3 "$FINAL_RELEASE/deploy/check-panel-dns.py" verify \
+  --panel-url "http://127.0.0.1:$API_PORT" --token-file "$DNS_CONFIG_DIR/replica.token" \
+  --state-file "$DNS_STATE_DIR/snapshot.json" --listen "$DNS_LISTEN_IP:53" \
+  --nameserver "${DOMAIN,,}" --identity-mode installed --expected-binary "$FINAL_RELEASE/bin/dns-authority"
 NGINX_RELOAD_ATTEMPTED=true
 systemctl enable --now nginx
 systemctl reload nginx
@@ -886,18 +991,32 @@ fi
 
 DOMAIN_DISPLAY="$DOMAIN"
 [[ "$DOMAIN" != "hl-panel.invalid" ]] || DOMAIN_DISPLAY="未设置（使用 IP 入口）"
+DNS_SETUP_PATH="/device-groups?setup=dns"
+if [[ -n "$HOSTED_DOMAIN" ]]; then DNS_SETUP_PATH+="&hostedDomain=$HOSTED_DOMAIN"; fi
 
 cat <<EOF
 
 HL-panel 安装完成
   版本：$RELEASE_ID
-  域名：$DOMAIN_DISPLAY
+  面板访问域名（登录与授权）：$DOMAIN_DISPLAY
   管理员：$ADMIN_USERNAME
   IP 入口：https://$PUBLIC_IP:$IP_HTTPS_PORT/
   API 本机监听：127.0.0.1:$API_PORT
   服务：hl-panel-control-api.service
+  DNS 服务：hl-panel-dns-authority.service（已通过本机 TCP/UDP 查询）
+  首台 NS 主机名：${DOMAIN,,}（A 记录应直接指向 $PUBLIC_IP）
+  DNS 监听：$DNS_LISTEN_IP:53
+
+首次托管向导：https://$DOMAIN$DNS_SETUP_PATH
+IP 入口向导：https://$PUBLIC_IP:$IP_HTTPS_PORT$DNS_SETUP_PATH
+登录后进入“设备组管理 → 灾容切换 → 域名管理”，确认托管根域和现有记录。
+请在防火墙和云安全组放行公网 TCP/UDP 53，按网页的真实 NS 和检查结果，在域名注册商完成一次 NS 设置。
+托管保存并完成接入后，设备组域名、节点加入退出与健康摘除由面板自动维护。
 
 EOF
+if [[ -n "$HOSTED_DOMAIN" ]]; then
+  log "向导预填根域：$HOSTED_DOMAIN（待网页确认保存）"
+fi
 if [[ -n "$LICENSE_ISSUER_URL" ]]; then
   if [[ "${LICENSE_AWAITING_REGISTRATION:-false}" == true ]]; then
     printf '  授权：免费版自动登记待完成（%s）；服务已保留，将自动重试。\n' "$LICENSE_DOMAIN"

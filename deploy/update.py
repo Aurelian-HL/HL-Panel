@@ -3,6 +3,7 @@
 import argparse
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import platform
@@ -28,6 +29,9 @@ STATE = Path('/var/lib/hl-panel')
 BACKUPS = Path('/var/backups/hl-panel')
 SYSTEMD_UNITS = Path('/etc/systemd/system')
 SERVICE = 'hl-panel-control-api.service'
+DNS_SERVICE = 'hl-panel-dns-authority.service'
+DNS_CONFIG = Path('/etc/hl-panel-dns')
+DNS_STATE = Path('/var/lib/hl-panel-dns')
 API = 'https://api.github.com/repos/Aurelian-HL/HL-Panel'
 REPO = 'https://github.com/Aurelian-HL/HL-Panel'
 # Installed binaries may carry a build channel suffix (for example
@@ -94,6 +98,241 @@ def check_candidate_license(destination):
     require(result.returncode == 0,
             '升级前授权检查未通过，当前服务未停止。请先使用已校验发行包的 deploy/setup-panel-license.sh --domain 管理域名 完成授权接入；不要删除身份或重装现有面板。')
     print('[HL-panel 更新] 本机签名授权身份已通过候选版本校验。', flush=True)
+
+
+
+def dns_identity_mode(arguments):
+    modes = []
+    for index, argument in enumerate(arguments):
+        if argument.startswith(('-identity-mode=', '--identity-mode=')):
+            modes.append(argument.split('=', 1)[1])
+        elif argument in ('-identity-mode', '--identity-mode'):
+            modes.append(arguments[index + 1] if index + 1 < len(arguments) else '')
+    require(len(modes) <= 1 and all(mode in ('installed', 'explicit') for mode in modes),
+            'DNS 身份模式无效，当前服务未停止')
+    return modes[0] if modes else 'explicit'
+
+
+def managed_dns_unit(destination):
+    result = subprocess.run(['systemctl', 'show', DNS_SERVICE, '--property=ExecStart',
+                             '--property=FragmentPath', '--property=DropInPaths',
+                             '--property=NeedDaemonReload'],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    require(result.returncode == 0, '无法确认 DNS 启动配置，当前服务未停止')
+    properties = dict(line.split('=', 1) for line in result.stdout.decode().splitlines() if '=' in line)
+    require(properties.get('NeedDaemonReload') == 'no', 'DNS 启动配置尚未重载，当前服务未停止')
+    command = re.fullmatch(r'\{\s*path=([^ ;{}]+)\s*;\s*argv\[\]=((?:[^;{}]|\$\{[A-Za-z_][A-Za-z0-9_]*\})*?)\s*;\s*ignore_errors=(?:yes|no)(?:\s*;[^{}]*)?\s*\}',
+                           properties.get('ExecStart', ''), re.DOTALL)
+    require(command is not None, '无法解析 DNS 启动配置，当前服务未停止')
+    try:
+        arguments = shlex.split(command[2])
+    except ValueError:
+        raise UpdateError('无法解析 DNS 启动参数，当前服务未停止') from None
+    require(arguments and arguments[0] == command[1] and command[1] in
+            (str(ROOT/'dns-authority'), str(ROOT/'current/bin/dns-authority')),
+            'DNS 启动程序不在当前受管目录，当前服务未停止')
+    mode = dns_identity_mode(arguments)
+    live = SYSTEMD_UNITS/DNS_SERVICE
+    relative = Path('deploy/systemd')/DNS_SERVICE
+    old, candidate = ROOT/'current'/relative, destination/relative
+    plan = None
+    if (properties.get('FragmentPath') == str(live) and not properties.get('DropInPaths') and
+            live.is_file() and not live.is_symlink() and old.is_file() and candidate.is_file() and
+            live.read_bytes() == old.read_bytes()):
+        private_regular(live)
+        private_regular(candidate)
+        lines = [line.removeprefix('ExecStart=') for line in candidate.read_text().splitlines()
+                 if line.startswith('ExecStart=')]
+        standard_command = ('/opt/hl-panel/dns-authority -panel-url=${HL_DNS_PANEL_URL}'
+                            ' -token-file=/etc/hl-panel-dns/replica.token'
+                            ' -state-file=/var/lib/hl-panel-dns/snapshot.json'
+                            ' -listen=${HL_DNS_LISTEN} -nameserver=${HL_DNS_NAMESERVER}'
+                            ' -identity-mode=installed')
+        require(lines == [standard_command],
+                '候选 DNS 安装模板缺少安装身份模式，当前服务未停止')
+        standard = candidate.read_text()
+        legacy_standard = standard.replace(' -identity-mode=installed', '', 1)
+        if old.read_text() in (standard, legacy_standard):
+            plan = {'previous_sha256': digest(live), 'candidate_sha256': digest(candidate)}
+    return mode, plan
+
+
+def managed_dns_configuration(destination):
+    link = ROOT/'dns-authority'
+    if not link.is_symlink() or os.readlink(link) != str(ROOT/'current/bin/dns-authority'):
+        return None
+    for release in (ROOT/'current', destination):
+        require((release/'bin/dns-authority').is_file() and
+                (release/'deploy/check-panel-dns.py').is_file(), '自动部署的 DNS 缺少更新或就绪检查程序，当前服务未停止')
+    private_regular(DNS_CONFIG/'dns-authority.env')
+    settings = {}
+    for line in (DNS_CONFIG/'dns-authority.env').read_text().splitlines():
+        if not line.strip() or line.lstrip().startswith('#'):
+            continue
+        key, separator, value = line.partition('=')
+        require(separator and key not in settings, '自动 DNS 环境配置无效，当前服务未停止')
+        fields = shlex.split(value)
+        require(len(fields) == 1, '自动 DNS 环境配置无效，当前服务未停止')
+        settings[key] = fields[0]
+    require(set(settings) == {'HL_DNS_PANEL_URL', 'HL_DNS_LISTEN', 'HL_DNS_NAMESERVER'},
+            '自动 DNS 环境配置无效，当前服务未停止')
+    settings['identity_mode'], settings['unit_update'] = managed_dns_unit(destination)
+    try:
+        origin = urllib.parse.urlsplit(settings['HL_DNS_PANEL_URL'])
+        local = (origin.scheme == 'http' and not origin.username and not origin.password and
+                 not origin.path.strip('/') and not origin.query and not origin.fragment and
+                 ipaddress.ip_address(origin.hostname).is_loopback)
+    except ValueError:
+        local = False
+    if not local:
+        settings['unit_update'] = None
+    status = subprocess.run(['systemctl', 'is-active', '--quiet', DNS_SERVICE],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=10)
+    require(status.returncode in (0, 3), '无法确认自动 DNS 服务状态，当前服务未停止')
+    settings['active'] = status.returncode == 0
+    if settings['active']:
+        verify_managed_dns(ROOT/'current', settings)
+    return settings
+
+
+def verify_managed_dns(release, settings):
+    command = [sys.executable, str(release/'deploy/check-panel-dns.py'), 'verify',
+         '--panel-url', settings['HL_DNS_PANEL_URL'],
+         '--token-file', str(DNS_CONFIG/'replica.token'),
+         '--state-file', str(DNS_STATE/'snapshot.json'),
+         '--listen', settings['HL_DNS_LISTEN'],
+         '--nameserver', settings['HL_DNS_NAMESERVER'],
+         '--expected-binary', str(release/'bin/dns-authority')]
+    if settings.get('identity_mode', 'explicit') == 'installed':
+        command.extend(['--identity-mode', 'installed'])
+    run(command)
+
+
+def replace_managed_dns_unit(source, metadata):
+    target = SYSTEMD_UNITS/DNS_SERVICE
+    private_regular(target)
+    require(digest(source) == metadata['sha256'], 'DNS 启动配置备份摘要不一致')
+    require(type(metadata['uid']) is int and metadata['uid'] == 0 and
+            type(metadata['gid']) is int and metadata['gid'] >= 0 and
+            type(metadata['mode']) is int and not metadata['mode'] & 0o022,
+            'DNS 启动配置权限记录无效')
+    pending = target.with_name('.' + target.name + '-' + str(os.getpid()))
+    try:
+        with pending.open('xb') as stream:
+            stream.write(source.read_bytes())
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chown(pending, metadata['uid'], metadata['gid'])
+        pending.chmod(metadata['mode'])
+        pending.replace(target)
+        if os.name != 'nt':
+            directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def install_managed_dns_unit(destination, settings):
+    if not settings or not settings.get('unit_update'):
+        return settings
+    plan = settings['unit_update']
+    live = SYSTEMD_UNITS/DNS_SERVICE
+    candidate = destination/'deploy/systemd'/DNS_SERVICE
+    require(digest(live) == plan['previous_sha256'] and digest(candidate) == plan['candidate_sha256'],
+            'DNS 启动配置在检查后发生变化')
+    replace_managed_dns_unit(candidate, {'sha256': plan['candidate_sha256'], 'uid': 0, 'gid': 0, 'mode': 0o644})
+    run(['systemctl', 'daemon-reload'])
+    return {**settings, 'identity_mode': 'installed'}
+
+
+def backup_managed_dns(backup, settings):
+    if settings is None:
+        return
+    for directory in (DNS_CONFIG, DNS_STATE):
+        require(directory.is_dir() and not directory.is_symlink(), 'DNS 配置或缓存目录无效')
+    snapshot = DNS_STATE/'snapshot.json'
+    record = {'settings': settings, 'snapshot': None}
+    if settings.get('unit_update'):
+        live = SYSTEMD_UNITS/DNS_SERVICE
+        private_regular(live)
+        require(digest(live) == settings['unit_update']['previous_sha256'], 'DNS 启动配置在检查后发生变化')
+        info = live.stat()
+        saved = backup/'dns-authority.service'
+        saved.write_bytes(live.read_bytes())
+        saved.chmod(0o600)
+        record['unit'] = {'sha256': digest(saved), 'uid': info.st_uid,
+                          'gid': info.st_gid, 'mode': stat.S_IMODE(info.st_mode)}
+    try:
+        info = snapshot.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None:
+        require(stat.S_ISREG(info.st_mode), 'DNS 缓存必须为普通文件')
+        with snapshot.open('rb') as stream:
+            require(os.path.samestat(info, os.fstat(stream.fileno())), 'DNS 缓存文件已变化')
+            raw = stream.read(8 * 1024 * 1024 + 1)
+        require(len(raw) <= 8 * 1024 * 1024, 'DNS 缓存超出备份范围')
+        saved = backup/'dns-snapshot.json'
+        saved.write_bytes(raw)
+        saved.chmod(0o600)
+        record['snapshot'] = {'sha256': digest(saved), 'uid': info.st_uid,
+                              'gid': info.st_gid, 'mode': stat.S_IMODE(info.st_mode)}
+    write_json_atomic(backup/'dns-update.json', record)
+
+
+def restore_managed_dns(backup):
+    journal = backup/'dns-update.json'
+    if not journal.is_file():
+        return None
+    private_regular(journal)
+    record = json.loads(journal.read_text())
+    settings = record['settings']
+    require(type(settings.get('active')) is bool, 'DNS 恢复记录无效')
+    if record.get('unit'):
+        saved = backup/'dns-authority.service'
+        private_regular(saved)
+        require(digest(saved) == record['unit']['sha256'], 'DNS 启动配置备份摘要不一致')
+    snapshot = DNS_STATE/'snapshot.json'
+    require(DNS_STATE.is_dir() and not DNS_STATE.is_symlink() and not snapshot.is_symlink(),
+            'DNS 缓存恢复路径无效')
+    metadata = record['snapshot']
+    if metadata is not None:
+        saved = backup/'dns-snapshot.json'
+        private_regular(saved)
+        require(digest(saved) == metadata['sha256'], 'DNS 缓存备份摘要不一致')
+        require(type(metadata['uid']) is int and type(metadata['gid']) is int and
+                type(metadata['mode']) is int and not metadata['mode'] & 0o022, 'DNS 缓存权限恢复记录无效')
+        if settings['active']:
+            run(['systemctl', 'stop', DNS_SERVICE])
+        pending = DNS_STATE/('.snapshot-rollback-' + str(os.getpid()))
+        require(not pending.exists() and not pending.is_symlink(), 'DNS 恢复临时文件已被占用')
+        try:
+            with pending.open('xb') as stream:
+                stream.write(saved.read_bytes())
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.chown(pending, metadata['uid'], metadata['gid'])
+            pending.chmod(metadata['mode'])
+            pending.replace(snapshot)
+        finally:
+            pending.unlink(missing_ok=True)
+    else:
+        if settings['active']:
+            run(['systemctl', 'stop', DNS_SERVICE])
+        snapshot.unlink(missing_ok=True)
+    if record.get('unit'):
+        replace_managed_dns_unit(backup/'dns-authority.service', record['unit'])
+        run(['systemctl', 'daemon-reload'])
+    return settings
+
+
+def restart_managed_dns(release, settings):
+    if settings is not None and settings['active']:
+        run(['systemctl', 'restart', DNS_SERVICE])
+        verify_managed_dns(release, settings)
 
 
 def cleanup_incomplete_update(backup, destination, stop_attempted):
@@ -726,7 +965,8 @@ def remove_upgrade_only_usage_objects(database, manifest):
         return re.search(r'(?m)^\d+;\s+\d+\s+\d+\s+TABLE\s+public\s+'+re.escape(name)+r'\s', manifest) is not None
     statements = []
     for name in ('hl_panel_audit_journal', 'hl_panel_rule_traffic', 'hl_panel_protocol_health',
-                 'hl_panel_host_traffic', 'hl_panel_service_archives', 'hl_panel_service_archive_key'):
+                 'hl_panel_host_traffic', 'hl_panel_service_archives', 'hl_panel_service_archive_key',
+                 'hl_panel_node_traffic_quotas'):
         if not saved_table(name):
             statements.append('DROP TABLE IF EXISTS public.'+name)
     for name in ('usage_rule_totals', 'usage_query_totals'):
@@ -764,6 +1004,7 @@ def rollback(backup):
     database,origin=configuration()
     require(digest(backup/'database.dump')==state['database_sha256'],'数据库备份摘要不一致，拒绝恢复')
     try:
+        dns = restore_managed_dns(backup)
         run(['systemctl','stop',SERVICE])
         restore_subscription_nginx(backup)
         restore_host_metrics(backup)
@@ -780,6 +1021,7 @@ def rollback(backup):
         switch(old)
         run(['systemctl','start',SERVICE])
         healthy(origin,state['previous_version'])
+        restart_managed_dns(old, dns)
         print('[HL-panel 更新] 已恢复升级前程序和数据库。')
     except Exception:
         # Do not serve an incompletely restored database/configuration, including
@@ -857,6 +1099,7 @@ def main():
             check_candidate_license(destination)
             # Recheck after download/preflight: startup settings may have changed.
             check_service_launch()
+            dns = managed_dns_configuration(destination)
             # Domains, TLS and custom routes remain intact. A bounded subscription
             # location is added below, with its own backup and rollback.
             # Runtime/schema changes are handled by the verified new binaries.
@@ -866,10 +1109,14 @@ def main():
             # Freeze the writer before copying state. Otherwise the archive key
             # could first appear after the filesystem backup but before pg_dump,
             # leaving committed encrypted sources without their matching key.
+            backup_managed_dns(backup, dns)
             with tarfile.open(backup/'config-state.tar.gz','w:gz') as saved:
                 saved.add(CONFIG,arcname='etc/hl-panel')
                 if STATE.is_dir():
                     saved.add(STATE,arcname='var/lib/hl-panel')
+                if dns is not None:
+                    saved.add(DNS_CONFIG,arcname='etc/hl-panel-dns')
+                    saved.add(DNS_STATE,arcname='var/lib/hl-panel-dns')
             backup_service_archive_key(backup)
             with (backup/'database.dump').open('wb') as stream:
                 run(['runuser','-u','postgres','--','pg_dump','-Fc','--dbname='+database],output=stream)
@@ -892,10 +1139,12 @@ def main():
             migration_domain_access(backup)
             web_update_channel(destination, backup)
             run([sys.executable,str(destination/'deploy/install-backup-retention.py'),'--release',str(destination),'--backup',str(backup)])
+            dns = install_managed_dns_unit(destination, dns)
             switch(destination)
             run(['systemctl','enable','--now','hl-panel-update.socket'])
             run(['systemctl','start',SERVICE])
             healthy(origin,target)
+            restart_managed_dns(destination, dns)
             updater.write_text(WRAPPER)
             updater.chmod(0o755)
             write_json_atomic(backup/'update-result.json', {'status':'complete','at_utc':datetime.now(timezone.utc).isoformat()})
