@@ -58,14 +58,15 @@ if [[ "$version" == "latest" ]]; then
   [[ "$origin" =~ ^https://[A-Za-z0-9][A-Za-z0-9.-]*(:[0-9]{1,5})?$ ]] || { echo '请使用含 HTTPS 面板地址的完整安装命令。' >&2; exit 2; }
   # GitHub's latest URL selects a published, non-draft, non-prerelease release.
   # Resolve its redirect without sending the panel URL or enrollment token.
-  release_url="$(curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 60 --output /dev/null --write-out '%{url_effective}' "https://github.com/$repository/releases/latest")" || {
+  release_url="$(curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --header 'Cache-Control: no-cache' --retry 2 --connect-timeout 15 --max-time 60 --output /dev/null --write-out '%{url_effective}' "https://github.com/$repository/releases/latest")" || {
     echo '无法获取最新正式版本，请检查 GitHub 网络连接后重试；未安装或注册节点。' >&2
     exit 1
   }
-  case "$release_url" in
-    "https://github.com/$repository/releases/tag/"*) version="${release_url##*/}" ;;
-    *) echo '最新正式版本地址无效；未安装或注册节点。' >&2; exit 2 ;;
-  esac
+  version="${release_url##*/}"
+  [[ "$release_url" == "https://github.com/$repository/releases/tag/$version" ]] || {
+    echo '最新正式版本地址无效；未安装或注册节点。' >&2
+    exit 2
+  }
 fi
 [[ "$version" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo 'Invalid release tag' >&2; exit 2; }
 temporary="$(mktemp -d)"

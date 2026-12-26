@@ -217,9 +217,10 @@ if [[ -z "$archive" ]]; then
   done
 fi
 printf '[HL-panel 节点] 验证 %s 安装包…\n' "$version"
-python3 - "$archive" "$checksum" "$temporary/release" <<'PY'
-import hashlib, pathlib, re, sys, tarfile
-archive, checksum, target = map(pathlib.Path, sys.argv[1:])
+python3 - "$archive" "$checksum" "$temporary/release" "$version" <<'PY'
+import hashlib, json, pathlib, re, subprocess, sys, tarfile
+archive, checksum, target = map(pathlib.Path, sys.argv[1:4])
+version = sys.argv[4]
 def require(condition, message):
     if not condition: raise SystemExit(message)
 def digest(path):
@@ -251,10 +252,27 @@ for line in (target/'SHA256SUMS').read_text().splitlines():
     require(re.fullmatch('[0-9a-f]{64}', expected) and name in names and name not in verified, '文件摘要清单无效')
     require((target/name).is_file() and digest(target/name) == expected, '文件摘要校验失败')
     verified.add(name)
-require({str(p.relative_to(target)) for p in target.rglob('*') if p.is_file()} == verified | {'SHA256SUMS'}, '存在未校验文件')
+require({p.relative_to(target).as_posix() for p in target.rglob('*') if p.is_file()} == verified | {'SHA256SUMS'}, '存在未校验文件')
 for name in ('bin/edge-agent', 'bin/xray', 'bin/gost', 'deploy/edge-agent/install.sh', 'deploy/edge-agent/enroll.sh', 'deploy/reset-unenrolled-node.py', 'deploy/install-node-update.py', 'deploy/reinstall-node.py', 'deploy/update-node.py', 'deploy/update.py', 'deploy/configure-node-bbr2.py', 'deploy/configure-node-bbr.py', 'deploy/configure-node-traffic-control.py', 'deploy/systemd/hl-panel-edge-agent.service'):
     require(name in verified, '缺少节点安装文件：' + name)
-(target/'bin/edge-agent').chmod(0o755)
+# Check the actual program before touching an existing installation or consuming
+# the enrollment token. A self-consistent archive may still belong to another tag.
+require('BUILD-INFO.json' in verified, '缺少构建版本信息，未注册或重装节点')
+info = json.loads((target/'BUILD-INFO.json').read_text(encoding='utf-8'))
+require(isinstance(info, dict) and info.get('version') == version, '安装包版本与所选标签不一致，未注册或重装节点')
+agent = target/'bin/edge-agent'
+programs = info.get('programs')
+record = programs.get('edge-agent') if isinstance(programs, dict) else None
+require(isinstance(record, dict) and record.get('sha256') == digest(agent),
+        'Agent 与构建记录不一致，未注册或重装节点')
+agent.chmod(0o755)
+try:
+    result = subprocess.run([str(agent), '--version'], capture_output=True, timeout=10)
+except (OSError, subprocess.TimeoutExpired):
+    raise SystemExit('无法核验 Agent 版本，未注册或重装节点') from None
+require(result.returncode == 0 and result.stdout.strip() == version.encode('ascii'),
+        'Agent 版本与所选标签不一致，未注册或重装节点')
+print('[HL-panel 节点] 安装包与 Agent 版本核验通过 ' + version)
 PY
 release="$temporary/release"
 for asset in geoip.dat geosite.dat; do
