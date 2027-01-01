@@ -103,8 +103,15 @@ def install(release,backup):
         for source,target in pairs:atomic(target,source.read_bytes(),0o755 if target.suffix=='.py' else 0o644)
         run(['systemd-analyze','verify',*(str(UNITS/n) for n in NAMES)])
         run(['systemctl','daemon-reload'])
-        run(['systemctl','enable','--now',TIMER])
-        require(active(),'Maintenance timer not active')
+        # --now alone does not restart an already active weekly timer.
+        run(['systemctl','enable',TIMER])
+        run(['systemctl','restart',TIMER])
+        require(active() and enabled()=='enabled','Maintenance timer not active or enabled')
+        next_run=run(['systemctl','show',TIMER,'-p','NextElapseUSecRealtime','--value']).strip()
+        require(next_run not in ('','n/a','infinity'),'Maintenance timer has no next run')
+        for source,target in pairs:
+            safe(target)
+            require(digest(target.read_bytes())==digest(source.read_bytes()),'Maintenance content mismatch')
     except BaseException:
         restore(backup)
         raise
