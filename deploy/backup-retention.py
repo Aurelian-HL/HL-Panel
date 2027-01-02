@@ -19,7 +19,7 @@ ROOT=Path('/opt/hl-panel')
 BACKUPS=Path('/var/backups/hl-panel')
 BACKUP_NAME=re.compile(r'^v[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.-]+)?-([0-9]{8}T[0-9]{6}Z)-[0-9a-f]{6}$')
 ONLINE_BACKUP_NAME=re.compile(r'^hl-online-[a-z][a-z0-9-]{0,31}-[0-9a-f]{20}$')
-COMPRESSED_NAME=re.compile(r'^hl0(25|26)-([a-z][a-z0-9-]{0,31})-([0-9a-f]{10})$')
+COMPRESSED_NAME=re.compile(r'^hl0(25|26|27)-([a-z][a-z0-9-]{0,31})-([0-9a-f]{10})$')
 PROTECTED_MARKERS=('KEEP', '.keep', 'update-in-progress', 'pruned-backup.json',
                    'manual-rollback.json', 'database.dump.partial', 'database.dump.zst.partial',
                    'database.dump.offloaded.json', 'database.dump.offload-pending.json',
@@ -282,7 +282,7 @@ def compressed_candidate(check,match):
     finished=completed_at(active.get('at'))
     require(completed_at(backup.get('verified'))<=completed_at(stage.get('at'))<=finished,
             'Inconsistent backup completion times')
-    if number=='26':
+    if number in ('26', '27'):
         require(stage['manifest']==job.get('manifest'), 'Staged package manifest mismatch')
         verify_maintenance(check,job,active)
     old=check.previous(job.get('old'),job['old_sha'],job['updater'])
